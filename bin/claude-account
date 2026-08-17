@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# Switch between Claude Code accounts without losing any account's credentials.
+#
+# Claude Code has no account switcher: /login overwrites the stored tokens in
+# place, and /logout can revoke them server-side. This tool snapshots the two
+# files that hold a login and swaps them, so every account's credentials stay
+# on disk and reusable. It never calls /logout, so nothing is revoked.
+#
+# A login lives in exactly two places:
+#   ~/.claude/.credentials.json          OAuth access + refresh tokens
+#   ~/.claude.json  -> userID, oauthAccount    cached identity
+#
+# Spec: docs/design.md
+# Tests: tests/claude-account.test.sh
+
+set -euo pipefail
+
+CFG_DIR="${CCA_CONFIG_DIR:-$HOME/.claude}"
+IDENTITY="${CCA_IDENTITY_FILE:-$HOME/.claude.json}"
+CREDS="$CFG_DIR/.credentials.json"
+STORE="$CFG_DIR/auth-profiles"
+
+PROG=${0##*/}
+
+# Distinct exit codes for the two blockable guards, so wrappers (the tray app)
+# can tell them apart without parsing messages.
+EX_RUNNING=10
+EX_UNSAVED=11
+
+die() { printf '%s: %s\n' "$PROG" "$1" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+$PROG — switch Claude Code accounts, keeping every account's credentials.
+
+usage:
+  $PROG save <name> [--force]     snapshot the logged-in account as <name>
+  $PROG list [--json]             list profiles ('*' marks the active one)
+  $PROG current [--json]          show the active account
+  $PROG use <name> [flags]        switch to <name>
+  $PROG rm <name> [--yes]         delete a profile
+  $PROG sessions [--json]         PIDs of running Claude Code processes
+
+exit codes:
+  0   success
+  1   error
+  $EX_RUNNING  blocked: Claude Code is running
+  $EX_UNSAVED  blocked: the active account has no profile
+
+use flags:
+  --force-running    switch even while Claude Code is running
+  --force-unsaved    switch even though the active account has no profile
+                     (its credentials are discarded — you will have to /login again)
+  --force            both of the above
+  --dry-run          print what would happen, change nothing
+
+notes:
+  Restart Claude Code after a switch; a running session already holds its
+  credentials and is unaffected.
+  This tool never runs /logout, so no snapshot is invalidated server-side.
+
+env:
+  CCA_CONFIG_DIR     default \$HOME/.claude
+  CCA_IDENTITY_FILE  default \$HOME/.claude.json
+EOF
+}
+
+# ------------------------------------------------------------------ helpers --
+
+# Write stdin to \$1 atomically at mode 600: a crash leaves the old file intact.
+atomic_write() {
+  local dest=$1 tmp="$1.tmp.$$"
+  cat > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
+atomic_copy() { atomic_write "$2" < "$1"; }
+
+valid_name() {
+  case $1 in
+    . | ..) return 1 ;;
+    *) [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] ;;
+  esac
+}
+
+require_name() {
+  [ -n "${1:-}" ] || die "missing profile name (see -h)"
+  valid_name "$1" || die "invalid profile name '$1' (allowed: letters, digits, . _ -)"
+}
+
+profile_dir() { printf '%s/%s' "$STORE" "$1"; }
+
+require_profile() {
+  local d
+  d=$(profile_dir "$1")
+  [ -d "$d" ] || die "no such profile: $1"
+  [ -f "$d/credentials.json" ] && [ -f "$d/identity.json" ] ||
+    die "profile '$1' is incomplete (missing credentials.json or identity.json)"
+}
+
+# Field from the live identity file, empty if absent.
+id_field() { jq -r "$1 // empty" "$IDENTITY" 2>/dev/null || true; }
+
+# Field from a profile's stored identity.
+prof_field() { jq -r "$2 // empty" "$(profile_dir "$1")/identity.json" 2>/dev/null || true; }
+
+active_uuid() { id_field '.oauthAccount.accountUuid'; }
+
+# Names of all complete profiles, one per line.
+profile_names() {
+  local d name
+  [ -d "$STORE" ] || return 0
+  for d in "$STORE"/*/; do
+    [ -f "$d/identity.json" ] || continue
+    name=${d%/}; name=${name##*/}
+    printf '%s\n' "$name"
+  done
+}
+
+# Name of the profile matching the active account; empty if none.
+active_profile() {
+  local uuid=$1 name
+  [ -n "$uuid" ] || return 0
+  while read -r name; do
+    [ -n "$name" ] || continue
+    if [ "$(prof_field "$name" '.oauthAccount.accountUuid')" = "$uuid" ]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  done < <(profile_names)
+}
+
+# PIDs of running Claude Code CLI processes.
+#
+# Resolved /proc/<pid>/exe is the only reliable signal here. `pgrep -f` on a
+# path pattern matches this script's own command line, and `pgrep -f claude`
+# matches the unrelated Claude Desktop app. The CLI also ships from more than
+# one location, and the native installer names its binary after the version
+# (2.1.233) rather than 'claude', so neither a single path nor a basename check
+# covers both installs.
+cli_pids() {
+  local exe target pid
+  for exe in /proc/[0-9]*/exe; do
+    target=$(readlink "$exe" 2>/dev/null) || continue
+    target=${target% (deleted)}
+    case $target in *claude-desktop*) continue ;; esac
+    if [[ $target == *.local/share/claude/versions/* ]] ||
+       [[ $target =~ anthropic\.claude-code[^/]*/resources/native-binary/claude$ ]]; then
+      pid=${exe#/proc/}; pid=${pid%/exe}
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+describe_active() {
+  local email org
+  email=$(id_field '.oauthAccount.emailAddress')
+  org=$(id_field '.oauthAccount.organizationName')
+  [ -n "$email" ] || { printf 'unknown account'; return; }
+  if [ -n "$org" ]; then printf '%s (%s)' "$email" "$org"; else printf '%s' "$email"; fi
+}
+
+preflight() {
+  command -v jq >/dev/null 2>&1 || die "jq is required but not on PATH"
+  [ -f "$IDENTITY" ] || die "identity file not found: $IDENTITY"
+  jq -e . "$IDENTITY" >/dev/null 2>&1 || die "identity file is not valid JSON: $IDENTITY"
+}
+
+# ----------------------------------------------------------------- commands --
+
+cmd_save() {
+  local name="" force=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --force) force=1 ;;
+      -*) die "unknown flag for save: $arg" ;;
+      *) [ -z "$name" ] && name=$arg || die "unexpected argument: $arg" ;;
+    esac
+  done
+  require_name "$name"
+
+  [ -f "$CREDS" ] ||
+    die "no credentials file at $CREDS — you are logged out; run claude and /login first"
+  [ -n "$(active_uuid)" ] ||
+    die "no oauthAccount in $IDENTITY — cannot identify the logged-in account"
+
+  local d
+  d=$(profile_dir "$name")
+  if [ -d "$d" ] && [ "$force" -eq 0 ]; then
+    die "profile '$name' already exists — pass --force to overwrite it"
+  fi
+
+  mkdir -p "$d"
+  chmod 700 "$STORE" "$d"
+  atomic_copy "$CREDS" "$d/credentials.json"
+  jq '{userID: .userID, oauthAccount: .oauthAccount}' "$IDENTITY" |
+    atomic_write "$d/identity.json"
+
+  printf "saved '%s' — %s\n" "$name" "$(describe_active)"
+}
+
+cmd_list() {
+  local json=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --json) json=1 ;;
+      *) die "unknown flag for list: $arg" ;;
+    esac
+  done
+
+  local uuid cur name mark email org found=0
+  uuid=$(active_uuid)
+  cur=$(active_profile "$uuid")
+
+  if [ "$json" -eq 1 ]; then
+    while read -r name; do
+      [ -n "$name" ] || continue
+      jq -n --arg name "$name" \
+            --arg email "$(prof_field "$name" '.oauthAccount.emailAddress')" \
+            --arg org "$(prof_field "$name" '.oauthAccount.organizationName')" \
+            --arg uuid "$(prof_field "$name" '.oauthAccount.accountUuid')" \
+            --argjson active "$(if [ "$name" = "$cur" ]; then echo true; else echo false; fi)" \
+            '{name: $name, email: $email, org: $org, uuid: $uuid, active: $active}'
+    done < <(profile_names) |
+      jq -s --arg cur "$cur" '{active: (if $cur == "" then null else $cur end), profiles: .}'
+    return 0
+  fi
+
+  while read -r name; do
+    [ -n "$name" ] || continue
+    found=1
+    [ "$name" = "$cur" ] && mark='*' || mark=' '
+    email=$(prof_field "$name" '.oauthAccount.emailAddress')
+    org=$(prof_field "$name" '.oauthAccount.organizationName')
+    printf '%s %-14s %-34s %s\n' "$mark" "$name" "${email:-?}" "${org:-}"
+  done < <(profile_names)
+  [ "$found" -eq 1 ] || echo "no profiles yet — run: $PROG save <name>"
+
+  if [ -n "$uuid" ] && [ -z "$cur" ]; then
+    printf '\nactive account is unsaved: %s\n' "$(describe_active)"
+  fi
+}
+
+cmd_current() {
+  local json=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --json) json=1 ;;
+      *) die "unknown flag for current: $arg" ;;
+    esac
+  done
+
+  if [ "$json" -eq 1 ]; then
+    local juuid jcur jout=false
+    juuid=$(active_uuid)
+    { [ -f "$CREDS" ] && [ -n "$juuid" ]; } || jout=true
+    jcur=$(active_profile "$juuid")
+    jq -n --argjson logged_out "$jout" \
+          --arg email "$(id_field '.oauthAccount.emailAddress')" \
+          --arg org "$(id_field '.oauthAccount.organizationName')" \
+          --arg uuid "$juuid" \
+          --arg profile "$jcur" \
+          '{logged_out: $logged_out, email: $email, org: $org, uuid: $uuid,
+            profile: (if $profile == "" then null else $profile end)}'
+    return 0
+  fi
+
+  if [ ! -f "$CREDS" ]; then
+    printf 'logged out — no credentials file at %s\n' "$CREDS"
+    return 0
+  fi
+  local uuid cur
+  uuid=$(active_uuid)
+  [ -n "$uuid" ] || { echo "logged out — no oauthAccount in $IDENTITY"; return 0; }
+
+  cur=$(active_profile "$uuid")
+  if [ -n "$cur" ]; then
+    printf "%s — profile '%s'\n" "$(describe_active)" "$cur"
+  else
+    printf '%s — unsaved (no profile matches; run: %s save <name>)\n' "$(describe_active)" "$PROG"
+  fi
+}
+
+cmd_use() {
+  local name="" force_running=0 force_unsaved=0 dry=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --force)         force_running=1; force_unsaved=1 ;;
+      --force-running) force_running=1 ;;
+      --force-unsaved) force_unsaved=1 ;;
+      --dry-run)       dry=1 ;;
+      -*) die "unknown flag for use: $arg" ;;
+      *) [ -z "$name" ] && name=$arg || die "unexpected argument: $arg" ;;
+    esac
+  done
+  require_name "$name"
+  require_profile "$name"
+
+  local uuid cur target_uuid
+  uuid=$(active_uuid)
+  cur=$(active_profile "$uuid")
+  target_uuid=$(prof_field "$name" '.oauthAccount.accountUuid')
+
+  if [ -n "$uuid" ] && [ "$uuid" = "$target_uuid" ]; then
+    printf "'%s' is already the active account — nothing to do\n" "$name"
+    return 0
+  fi
+
+  # Guard 2: a running CLI rewrites the identity file on exit, clobbering the swap.
+  local pids count
+  pids=$(cli_pids || true)
+  count=$([ -n "$pids" ] && printf '%s\n' "$pids" | wc -l || echo 0)
+  if [ "$count" -gt 0 ] && [ "$force_running" -eq 0 ]; then
+    printf '%s: Claude Code is running (%s process(es): %s).\n' \
+      "$PROG" "$count" "$(printf '%s' "$pids" | tr '\n' ' ')" >&2
+    printf '       It rewrites %s on exit, which would undo this switch.\n' "$IDENTITY" >&2
+    printf '       Quit every session — IDE/VS Code extension sessions count too —\n' >&2
+    printf '       or pass --force-running.\n' >&2
+    exit "$EX_RUNNING"
+  fi
+
+  # Guard 3: never silently discard a login that has no snapshot.
+  if [ -n "$uuid" ] && [ -z "$cur" ] && [ "$force_unsaved" -eq 0 ]; then
+    printf '%s: the active account has no profile: %s\n' "$PROG" "$(describe_active)" >&2
+    printf "       Switching would discard its credentials. Run '%s save <name>' first,\n" "$PROG" >&2
+    printf '       or pass --force-unsaved to abandon them.\n' >&2
+    exit "$EX_UNSAVED"
+  fi
+
+  if [ "$dry" -eq 1 ]; then
+    printf 'dry run — nothing changed (%s CLI process(es) detected)\n' "$count"
+    [ -n "$cur" ] && printf "  refresh snapshot of '%s' from the live files\n" "$cur"
+    printf '  %s -> %s\n' "$(profile_dir "$name")/credentials.json" "$CREDS"
+    printf '  set userID + oauthAccount in %s from %s\n' "$IDENTITY" "$(profile_dir "$name")/identity.json"
+    return 0
+  fi
+
+  # Refresh the outgoing profile: Claude Code rotates the refresh token as you
+  # use it, so a snapshot taken at `save` time goes stale.
+  if [ -n "$cur" ] && [ -f "$CREDS" ]; then
+    atomic_copy "$CREDS" "$(profile_dir "$cur")/credentials.json"
+    jq '{userID: .userID, oauthAccount: .oauthAccount}' "$IDENTITY" |
+      atomic_write "$(profile_dir "$cur")/identity.json"
+  fi
+
+  atomic_copy "$(profile_dir "$name")/credentials.json" "$CREDS"
+  jq --slurpfile id "$(profile_dir "$name")/identity.json" '. + $id[0]' "$IDENTITY" |
+    atomic_write "$IDENTITY"
+
+  local email org
+  email=$(id_field '.oauthAccount.emailAddress')
+  org=$(id_field '.oauthAccount.organizationName')
+  [ -n "$cur" ] && printf "refreshed snapshot of '%s'\n" "$cur"
+  printf "now '%s' — %s%s\n" "$name" "${email:-unknown}" \
+    "$([ -n "$org" ] && printf ' (%s)' "$org")"
+  echo "restart Claude Code to pick this up."
+}
+
+cmd_sessions() {
+  local json=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --json) json=1 ;;
+      *) die "unknown flag for sessions: $arg" ;;
+    esac
+  done
+
+  local pids
+  pids=$(cli_pids || true)
+  if [ "$json" -eq 1 ]; then
+    printf '%s' "$pids" |
+      jq -R -s 'split("\n") | map(select(length > 0) | tonumber) | {count: length, pids: .}'
+    return 0
+  fi
+  [ -n "$pids" ] && printf '%s\n' "$pids" || true
+}
+
+cmd_rm() {
+  local name="" yes=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --yes | -y) yes=1 ;;
+      -*) die "unknown flag for rm: $arg" ;;
+      *) [ -z "$name" ] && name=$arg || die "unexpected argument: $arg" ;;
+    esac
+  done
+  require_name "$name"
+  require_profile "$name"
+
+  if [ "$yes" -eq 0 ]; then
+    printf "delete profile '%s' (%s)? its credentials cannot be recovered [y/N] " \
+      "$name" "$(prof_field "$name" '.oauthAccount.emailAddress')"
+    local reply
+    read -r reply || reply=""
+    case $reply in [yY] | [yY][eE][sS]) ;; *) echo "aborted"; return 0 ;; esac
+  fi
+
+  command rm -rf -- "$(profile_dir "$name")"
+  printf "deleted '%s'\n" "$name"
+}
+
+# --------------------------------------------------------------------- main --
+
+[ $# -gt 0 ] || { usage; exit 1; }
+
+case $1 in
+  -h | --help | help) usage; exit 0 ;;
+esac
+
+preflight
+sub=$1
+shift
+case $sub in
+  save)     cmd_save "$@" ;;
+  list|ls)  cmd_list "$@" ;;
+  current)  cmd_current "$@" ;;
+  use)      cmd_use "$@" ;;
+  rm)       cmd_rm "$@" ;;
+  sessions) cmd_sessions "$@" ;;
+  *)       die "unknown command '$sub' (see -h)" ;;
+esac

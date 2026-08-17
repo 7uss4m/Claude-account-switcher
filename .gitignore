@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Never let credentials into the history, however they end up in the tree.
+auth-profiles/
+.credentials.json
+*credentials.json
+.claude.json
+*.tmp.*

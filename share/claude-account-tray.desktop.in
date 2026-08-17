@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Account
+GenericName=Claude Code account switcher
+Comment=Switch Claude Code accounts from the system tray
+Exec=@EXEC@
+Icon=user-identity
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""System-tray switcher for Claude Code accounts (KDE/Plasma, StatusNotifierItem).
+
+Owns no credential logic: every operation shells out to the claude-account CLI, which is
+covered by tests/claude-account.test.sh. This file is menu, dialogs, and flow only.
+
+The switch flow lives in resolve_switch(), a pure function taking a Cli and a Ui, so it
+can be exercised headlessly with stubs — see tests/claude-account-tray.test.py.
+
+Spec: docs/design.md
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AppIndicator3", "0.1")
+from gi.repository import AppIndicator3, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "claude-account-tray"
+ICON = "user-identity"
+
+# Exit codes from claude-account: the two guards a wrapper can offer to override.
+EX_RUNNING = 10
+EX_UNSAVED = 11
+
+class CliError(Exception):
+    pass
+
+
+def find_cli():
+    """Locate the claude-account CLI.
+
+    Checked in order so a clone runs from its own tree, an installed copy finds the
+    installed CLI, and CCA_CLI always wins for tests.
+    """
+    env = os.environ.get("CCA_CLI")
+    if env:
+        return env
+    here = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        os.path.join(here, "claude-account"),
+        os.path.expanduser("~/.claude/bin/claude-account"),
+        os.path.expanduser("~/.local/bin/claude-account"),
+    ]
+    for c in candidates:
+        if os.access(c, os.X_OK):
+            return c
+    found = shutil.which("claude-account")
+    return found or candidates[0]
+
+
+class Cli:
+    """Thin wrapper around the claude-account CLI."""
+
+    def __init__(self, path=None):
+        self.path = path or find_cli()
+
+    def _run(self, *args):
+        try:
+            p = subprocess.run(
+                [self.path, *args], capture_output=True, text=True, timeout=20
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise CliError(f"cannot run {self.path}: {e}") from e
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+    def _json(self, *args):
+        rc, out, err = self._run(*args)
+        if rc != 0:
+            raise CliError(err or out or f"{args[0]} failed ({rc})")
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError as e:
+            raise CliError(f"{args[0]} returned invalid JSON: {e}") from e
+
+    def current(self):
+        return self._json("current", "--json")
+
+    def profiles(self):
+        return self._json("list", "--json")
+
+    def sessions(self):
+        return self._json("sessions", "--json")
+
+    def use(self, name, force_running=False, force_unsaved=False, dry_run=False):
+        args = ["use", name]
+        if force_running:
+            args.append("--force-running")
+        if force_unsaved:
+            args.append("--force-unsaved")
+        if dry_run:
+            args.append("--dry-run")
+        return self._run(*args)
+
+    def save(self, name):
+        return self._run("save", name, "--force")
+
+
+def resolve_switch(cli, name, ui):
+    """Switch to `name`, negotiating each guard through `ui`.
+
+    Every probe is a --dry-run, so nothing is touched until all guards are satisfied
+    and the real switch runs last. Returns True if the switch happened.
+    """
+    force_running = False
+    force_unsaved = False
+
+    while True:
+        rc, out, err = cli.use(
+            name, force_running=force_running, force_unsaved=force_unsaved, dry_run=True
+        )
+        if rc == 0:
+            break
+
+        if rc == EX_RUNNING and not force_running:
+            try:
+                s = cli.sessions()
+            except CliError:
+                s = {"count": 0, "pids": []}
+            if not ui.confirm_running(s.get("count", 0), s.get("pids", [])):
+                return False
+            force_running = True
+            continue
+
+        if rc == EX_UNSAVED and not force_unsaved:
+            try:
+                cur = cli.current()
+            except CliError:
+                cur = {}
+            choice = ui.ask_unsaved(cur.get("email") or "the active account")
+            if choice == "save":
+                new_name = ui.prompt_name()
+                if not new_name:
+                    return False
+                srv, sout, serr = cli.save(new_name)
+                if srv != 0:
+                    ui.error(serr or sout or "save failed")
+                    return False
+                continue
+            if choice == "discard":
+                force_unsaved = True
+                continue
+            return False
+
+        ui.error(err or out or f"switch failed ({rc})")
+        return False
+
+    rc, out, err = cli.use(
+        name, force_running=force_running, force_unsaved=force_unsaved
+    )
+    if rc != 0:
+        ui.error(err or out or f"switch failed ({rc})")
+        return False
+
+    ui.notify(f"Now using '{name}'", "Restart Claude Code to pick this up.")
+    return True
+
+
+class GtkUi:
+    """resolve_switch's dialogs, as real GTK windows."""
+
+    @staticmethod
+    def _dialog(kind, text, secondary=None):
+        d = Gtk.MessageDialog(
+            transient_for=None, modal=True, message_type=kind, text=text
+        )
+        if secondary:
+            d.format_secondary_text(secondary)
+        return d
+
+    def confirm_running(self, count, pids):
+        plural = "session" if count == 1 else "sessions"
+        d = self._dialog(
+            Gtk.MessageType.WARNING,
+            f"Claude Code is running ({count} {plural}).",
+            "A running session rewrites ~/.claude.json when it exits, which may undo "
+            "this switch. IDE and VS Code extension sessions count too.\n\n"
+            f"PIDs: {' '.join(str(p) for p in pids)}",
+        )
+        d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("Switch anyway", Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        r = d.run()
+        d.destroy()
+        return r == Gtk.ResponseType.OK
+
+    def ask_unsaved(self, email):
+        d = self._dialog(
+            Gtk.MessageType.WARNING,
+            "The active account has no saved profile.",
+            f"{email} would lose its credentials, and you would have to log in again.\n\n"
+            "Save it as a profile first?",
+        )
+        d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("Discard it", Gtk.ResponseType.REJECT)
+        d.add_button("Save first", Gtk.ResponseType.ACCEPT)
+        d.set_default_response(Gtk.ResponseType.ACCEPT)
+        r = d.run()
+        d.destroy()
+        return {
+            Gtk.ResponseType.ACCEPT: "save",
+            Gtk.ResponseType.REJECT: "discard",
+        }.get(r, "cancel")
+
+    def prompt_name(self):
+        d = Gtk.Dialog(title="Save current account", transient_for=None, modal=True)
+        d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("Save", Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.OK)
+        box = d.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+        box.add(Gtk.Label(label="Profile name (letters, digits, . _ -):", xalign=0))
+        entry = Gtk.Entry()
+        entry.set_activates_default(True)
+        box.add(entry)
+        d.show_all()
+        r = d.run()
+        name = entry.get_text().strip()
+        d.destroy()
+        return name if r == Gtk.ResponseType.OK and name else None
+
+    def error(self, message):
+        d = self._dialog(Gtk.MessageType.ERROR, "Claude Account", message)
+        d.add_button("Close", Gtk.ResponseType.CLOSE)
+        d.run()
+        d.destroy()
+
+    @staticmethod
+    def notify(title, body=""):
+        try:
+            subprocess.run(
+                ["notify-send", "-a", "Claude Account", "-i", ICON, title, body],
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+class Tray:
+    def __init__(self, app, cli):
+        self.app = app
+        self.cli = cli
+        self.ui = GtkUi()
+        self._building = False
+        self._pending_rebuild = None
+        self._monitors = []
+
+        self.indicator = AppIndicator3.Indicator.new(
+            APP_ID, ICON, AppIndicator3.IndicatorCategory.APPLICATION_STATUS
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("Claude Account")
+
+        self.rebuild()
+        self._watch_files()
+
+    # ---------------------------------------------------------------- menu --
+
+    def rebuild(self):
+        self._building = True
+        try:
+            menu = Gtk.Menu()
+            try:
+                cur = self.cli.current()
+                data = self.cli.profiles()
+            except CliError as e:
+                item = Gtk.MenuItem(label=f"error: {e}")
+                item.set_sensitive(False)
+                menu.append(item)
+                cur, data = {}, {"profiles": []}
+            else:
+                menu.append(self._header(cur))
+                menu.append(Gtk.SeparatorMenuItem())
+                self._append_profiles(menu, data["profiles"])
+
+            menu.append(Gtk.SeparatorMenuItem())
+
+            save = Gtk.MenuItem(label="Save current account…")
+            save.connect("activate", self.on_save)
+            menu.append(save)
+
+            refresh = Gtk.MenuItem(label="Refresh")
+            refresh.connect("activate", lambda _i: self.rebuild())
+            menu.append(refresh)
+
+            menu.append(Gtk.SeparatorMenuItem())
+            quit_item = Gtk.MenuItem(label="Quit")
+            quit_item.connect("activate", lambda _i: self.app.quit())
+            menu.append(quit_item)
+
+            menu.show_all()
+            self.indicator.set_menu(menu)
+            self._menu = menu  # keep a reference; GTK does not own it
+
+            label = "logged out" if cur.get("logged_out") else (cur.get("email") or "?")
+            self.indicator.set_title(f"Claude Account — {label}")
+        finally:
+            self._building = False
+
+    @staticmethod
+    def _header(cur):
+        if cur.get("logged_out"):
+            text = "logged out"
+        else:
+            text = cur.get("email") or "unknown account"
+            if cur.get("org"):
+                text += f"  ({cur['org']})"
+            if not cur.get("profile"):
+                text += "  — unsaved"
+        item = Gtk.MenuItem(label=text)
+        item.set_sensitive(False)
+        return item
+
+    def _append_profiles(self, menu, profiles):
+        if not profiles:
+            item = Gtk.MenuItem(label="No profiles yet — save the current account")
+            item.connect("activate", self.on_save)
+            menu.append(item)
+            return
+
+        # Build every radio item and set its state BEFORE connecting any handler:
+        # set_active() emits 'activate', which would otherwise fire a spurious switch
+        # on each rebuild.
+        items = []
+        group = None
+        for p in profiles:
+            label = p["name"]
+            if p.get("email"):
+                label += f"   {p['email']}"
+            item = Gtk.RadioMenuItem(label=label)
+            if group is None:
+                group = item
+            else:
+                item.join_group(group)
+            items.append((item, p["name"]))
+            menu.append(item)
+
+        for item, name in items:
+            item.set_active(
+                any(p["name"] == name and p.get("active") for p in profiles)
+            )
+
+        for item, name in items:
+            item.connect("activate", self.on_pick, name)
+
+    # ------------------------------------------------------------ handlers --
+
+    def on_pick(self, item, name):
+        if self._building or not item.get_active():
+            return
+        # Let the menu pop down before a modal dialog appears.
+        GLib.idle_add(self._do_switch, name)
+
+    def _do_switch(self, name):
+        try:
+            resolve_switch(self.cli, name, self.ui)
+        except CliError as e:
+            self.ui.error(str(e))
+        self.rebuild()
+        return False
+
+    def on_save(self, _item):
+        GLib.idle_add(self._do_save)
+
+    def _do_save(self):
+        name = self.ui.prompt_name()
+        if name:
+            rc, out, err = self.cli.save(name)
+            if rc != 0:
+                self.ui.error(err or out or "save failed")
+            else:
+                self.ui.notify(f"Saved '{name}'")
+        self.rebuild()
+        return False
+
+    # ------------------------------------------------------------ watching --
+
+    def _watch_files(self):
+        cfg = os.environ.get("CCA_CONFIG_DIR", os.path.expanduser("~/.claude"))
+        identity = os.environ.get(
+            "CCA_IDENTITY_FILE", os.path.expanduser("~/.claude.json")
+        )
+        for path in (identity, cfg, os.path.join(cfg, "auth-profiles")):
+            if not os.path.exists(path):
+                continue
+            try:
+                mon = Gio.File.new_for_path(path).monitor(
+                    Gio.FileMonitorFlags.NONE, None
+                )
+            except GLib.Error:
+                continue
+            mon.connect("changed", self._on_file_change)
+            self._monitors.append(mon)
+
+    def _on_file_change(self, *_args):
+        # Live sessions rewrite ~/.claude.json constantly, so coalesce.
+        if self._pending_rebuild:
+            GLib.source_remove(self._pending_rebuild)
+        self._pending_rebuild = GLib.timeout_add(1000, self._flush_rebuild)
+
+    def _flush_rebuild(self):
+        self._pending_rebuild = None
+        self.rebuild()
+        if len(self._monitors) < 3:  # auth-profiles may have appeared since startup
+            for mon in self._monitors:
+                mon.cancel()
+            self._monitors = []
+            self._watch_files()
+        return False
+
+
+def main():
+    cli = Cli()
+    if not os.access(cli.path, os.X_OK):
+        print(f"{APP_ID}: {cli.path} not found or not executable", file=sys.stderr)
+        return 1
+
+    app = Gtk.Application(
+        application_id="org.claude.AccountTray",
+        flags=Gio.ApplicationFlags.FLAGS_NONE,
+    )
+    holder = {}
+
+    def on_activate(a):
+        if "tray" not in holder:  # single instance: a second launch just re-activates
+            holder["tray"] = Tray(a, cli)
+            a.hold()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
