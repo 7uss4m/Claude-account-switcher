@@ -5,7 +5,11 @@
 # CCA_IDENTITY_FILE, so the real login is never touched. The only tests that
 # read the real config are explicitly marked read-only.
 #
-# Set SCRIPT to test an installed copy instead of this repo's.
+# This suite is the contract both implementations answer to. Set SCRIPT to test
+# an installed copy, or to bin/claude-account.ps1 to test the Windows port --
+# a .ps1 is dispatched through powershell/pwsh automatically. Everything below
+# goes through argv, exit codes and files, so nothing here knows which language
+# is on the other side.
 
 set -uo pipefail
 
@@ -14,6 +18,17 @@ SCRIPT="${SCRIPT:-$HERE/../bin/claude-account}"
 PASS=0
 FAIL=0
 ROOT=""
+WINDOWS=0
+[ "${OS:-}" = "Windows_NT" ] && WINDOWS=1
+
+# The PowerShell implementation needs an interpreter; the bash one is executed.
+PS_HOST=""
+case $SCRIPT in
+  *.ps1)
+    PS_HOST="${PS_HOST_OVERRIDE:-$(command -v powershell || command -v pwsh || true)}"
+    [ -n "$PS_HOST" ] || { echo "FATAL: no powershell or pwsh found to run $SCRIPT"; exit 1; }
+    ;;
+esac
 
 # ---------------------------------------------------------------- harness ----
 
@@ -24,7 +39,15 @@ check()   { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected [$3] got [
 contains(){ case "$2" in *"$3"*) ok "$1";; *) bad "$1" "output lacked [$3]: $2";; esac; }
 
 # Runs the tool, capturing combined output in $OUT and status in $RC.
-run() { OUT=$("$SCRIPT" "$@" 2>&1); RC=$?; return 0; }
+run() {
+  if [ -n "$PS_HOST" ]; then
+    OUT=$("$PS_HOST" -NoProfile -File "$SCRIPT" "$@" 2>&1)
+  else
+    OUT=$("$SCRIPT" "$@" 2>&1)
+  fi
+  RC=$?
+  return 0
+}
 
 setup() {
   ROOT=$(mktemp -d /tmp/cca-test.XXXXXX)
@@ -34,7 +57,7 @@ setup() {
   login_as work
 }
 
-teardown() { [ -n "$ROOT" ] && rm -rf "$ROOT"; }
+teardown() { stop_fake_cli; [ -n "$ROOT" ] && rm -rf "$ROOT"; }
 
 # Fakes a logged-in account: writes an identity file carrying two extra
 # top-level keys (projects, mcpServers) whose survival we assert later, plus a
@@ -50,7 +73,12 @@ login_as() {
     "organizationUuid": "org-$who",
     "organizationName": "Org $who"
   },
-  "projects": { "/some/path": { "history": ["keep me"] } },
+  "projects": {
+    "/some/path": {
+      "history": ["keep me"],
+      "deep": { "a": { "b": { "c": { "d": "bottom" } } } }
+    }
+  },
   "mcpServers": { "demo": { "command": "demo" } }
 }
 EOF
@@ -59,13 +87,64 @@ EOF
   chmod 600 "$CCA_CONFIG_DIR/.credentials.json"
 }
 
-sum()   { sha256sum "$1" | cut -d' ' -f1; }
-perms() { stat -c '%a' "$1"; }
+if command -v sha256sum >/dev/null 2>&1; then
+  sum() { sha256sum "$1" | cut -d' ' -f1; }
+else
+  sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
+fi
+
+# "owner-only" when a path is protected as credentials must be, else what it
+# actually is. Linux states that as a mode; Windows has no mode, so the
+# equivalent claim is that no ACE opens the path to other accounts.
+protected() {
+  if [ "$WINDOWS" -eq 1 ]; then
+    local acl
+    acl=$(icacls "$(cygpath -w "$1")" 2>&1)
+    case $acl in
+      *'BUILTIN\Users'* | *Everyone* | *'Authenticated Users'*) printf 'world-readable' ;;
+      *) printf 'owner-only' ;;
+    esac
+  else
+    local mode
+    mode=$(stat -c '%a' "$1")
+    if [ "$mode" = "$2" ]; then printf 'owner-only'; else printf 'mode %s' "$mode"; fi
+  fi
+}
+
 active(){ jq -r '.oauthAccount.accountUuid' "$CCA_IDENTITY_FILE"; }
+
+# A process whose executable really does sit at a Claude Code install path.
+#
+# Guard 2 used to be tested against whatever live session the developer had
+# open, which no CI runner has. Faking the process rather than the detection
+# keeps the real /proc and Win32_Process code paths under test.
+FAKE_PID=""
+start_fake_cli() {
+  local dir="$ROOT/.local/share/claude/versions"
+  mkdir -p "$dir"
+  if [ "$WINDOWS" -eq 1 ]; then
+    cp "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/ping.exe" "$dir/9.9.9.exe"
+    "$dir/9.9.9.exe" -n 60 127.0.0.1 >/dev/null 2>&1 &
+  else
+    cp "$(command -v sleep)" "$dir/9.9.9"
+    "$dir/9.9.9" 60 >/dev/null 2>&1 &
+  fi
+  FAKE_PID=$!
+  sleep 1
+}
+stop_fake_cli() {
+  [ -n "$FAKE_PID" ] && kill "$FAKE_PID" 2>/dev/null
+  FAKE_PID=""
+}
 
 # ------------------------------------------------------------------ tests ----
 
-[ -x "$SCRIPT" ] || { echo "FATAL: $SCRIPT missing or not executable"; exit 1; }
+if [ -n "$PS_HOST" ]; then
+  [ -f "$SCRIPT" ] || { echo "FATAL: $SCRIPT missing"; exit 1; }
+  echo "driving $SCRIPT via $PS_HOST"
+else
+  [ -x "$SCRIPT" ] || { echo "FATAL: $SCRIPT missing or not executable"; exit 1; }
+fi
 
 echo "save"
 setup
@@ -74,8 +153,8 @@ check "exits 0"                     "$RC" 0
 check "credentials snapshotted"     "$(sum "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json")" "$(sum "$CCA_CONFIG_DIR/.credentials.json")"
 check "identity captured"           "$(jq -r '.oauthAccount.accountUuid' "$CCA_CONFIG_DIR/auth-profiles/work/identity.json")" "uuid-work"
 check "userID captured"             "$(jq -r '.userID' "$CCA_CONFIG_DIR/auth-profiles/work/identity.json")" "uid-work"
-check "store dir is 700"            "$(perms "$CCA_CONFIG_DIR/auth-profiles")" "700"
-check "credentials copy is 600"     "$(perms "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json")" "600"
+check "store dir is owner-only"     "$(protected "$CCA_CONFIG_DIR/auth-profiles" 700)" "owner-only"
+check "credentials copy owner-only" "$(protected "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json" 600)" "owner-only"
 
 run save work
 check "refuses overwrite"           "$RC" 1
@@ -131,7 +210,10 @@ echo
 echo "guard 2: running CLI"
 run save personal
 check "personal saved"              "$RC" 0
-run use work                         # no --force-running, real CLI sessions live
+start_fake_cli                       # a process at a real install path
+run sessions --json
+check "detection finds the session" "$(printf '%s' "$OUT" | jq -r '.count > 0')" "true"
+run use work                         # no --force-running
 check "refuses while CLI runs"       "$RC" 10
 contains "refusal mentions running"  "$OUT" "running"
 contains "refusal mentions IDE"      "$OUT" "IDE"
@@ -145,6 +227,7 @@ check "dry-run exits 0"             "$RC" 0
 check "dry-run left identity"       "$(sum "$CCA_IDENTITY_FILE")" "$before_id"
 check "dry-run left credentials"    "$(sum "$CCA_CONFIG_DIR/.credentials.json")" "$before_cr"
 contains "dry-run reports cli count" "$OUT" "CLI process"
+stop_fake_cli
 
 echo
 echo "use: the actual switch"
@@ -155,9 +238,13 @@ check "switch exits 0"              "$RC" 0
 check "now active: work"            "$(active)" "uuid-work"
 check "userID swapped too"          "$(jq -r '.userID' "$CCA_IDENTITY_FILE")" "uid-work"
 check "credentials restored"        "$(sum "$CCA_CONFIG_DIR/.credentials.json")" "$(sum "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json")"
-check "restored creds are 600"      "$(perms "$CCA_CONFIG_DIR/.credentials.json")" "600"
+check "restored creds owner-only"   "$(protected "$CCA_CONFIG_DIR/.credentials.json" 600)" "owner-only"
 check "outgoing auto-snapshotted"   "$(sum "$CCA_CONFIG_DIR/auth-profiles/personal/credentials.json")" "$rotated"
 check "other keys preserved"        "$(jq -r '.projects."/some/path".history[0]' "$CCA_IDENTITY_FILE")" "keep me"
+# Deeply nested keys survive the rewrite. PowerShell's ConvertTo-Json defaults
+# to -Depth 2 and replaces anything below it with "", so this is where silent
+# destruction of project history and MCP config would show up.
+check "deep nesting preserved"      "$(jq -r '.projects."/some/path".deep.a.b.c.d' "$CCA_IDENTITY_FILE")" "bottom"
 check "mcpServers preserved"        "$(jq -r '.mcpServers.demo.command' "$CCA_IDENTITY_FILE")" "demo"
 check "no temp files left"          "$(find "$CCA_CONFIG_DIR" -name '*.tmp*' | wc -l)" "0"
 
@@ -189,18 +276,60 @@ run rm personal --yes
 check "rm exits 0"                  "$RC" 0
 check "profile gone"                "$([ -d "$CCA_CONFIG_DIR/auth-profiles/personal" ] && echo yes || echo no)" "no"
 
+echo
+echo "an unrewritable identity file is refused, not truncated"
+teardown
+setup
+run save work
+login_as personal
+run save personal
+# 110 nested objects: past the depth PowerShell's ConvertTo-Json will serialize,
+# and it does not stringify what it cannot reach -- it substitutes "". Either
+# implementation may succeed or refuse here; neither may destroy the file.
+#
+# The depth is bounded on both sides: over 100 to exceed the port's ceiling,
+# under jq's own parse limit so the fixture can be built and inspected at all.
+jq -n 'reduce range(0;110) as $i ("bottom"; {a: .})' > "$ROOT/deep.json"
+if jq -e . "$ROOT/deep.json" >/dev/null 2>&1; then
+  jq --slurpfile deep "$ROOT/deep.json" '. + {deepkey: $deep[0]}' "$CCA_IDENTITY_FILE" > "$ROOT/id.json"
+  mv "$ROOT/id.json" "$CCA_IDENTITY_FILE"
+  deep_id=$(sum "$CCA_IDENTITY_FILE"); deep_cr=$(sum "$CCA_CONFIG_DIR/.credentials.json")
+  run use work --force-running
+  check "deep value survived"         "$(jq -r '[.deepkey | .. | strings] | map(select(. == "bottom")) | length' "$CCA_IDENTITY_FILE")" "1"
+  check "identity still parses"       "$(jq -e . "$CCA_IDENTITY_FILE" >/dev/null 2>&1 && echo ok)" "ok"
+  check "no temp files left behind"   "$(find "$CCA_CONFIG_DIR" "$ROOT" -name '*.tmp*' | wc -l)" "0"
+  # Whichever way it went, the two files must agree. A refusal that had already
+  # swapped the credentials would leave one account's tokens beside the other's
+  # identity -- a state neither /login nor another switch expects.
+  if [ "$RC" -eq 0 ]; then
+    check "switch completed cleanly"  "$(active)" "uuid-work"
+    check "credentials match identity" "$(sum "$CCA_CONFIG_DIR/.credentials.json")" "$(sum "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json")"
+  else
+    check "refusal left identity"     "$(sum "$CCA_IDENTITY_FILE")" "$deep_id"
+    check "refusal left credentials"  "$(sum "$CCA_CONFIG_DIR/.credentials.json")" "$deep_cr"
+  fi
+else
+  echo "  skipped  this jq cannot parse a 110-deep fixture"
+fi
+
 teardown
 
 echo
 echo "read-only against the real config"
 unset CCA_CONFIG_DIR CCA_IDENTITY_FILE
-real_before=$(sum "$HOME/.claude.json")
-run current
-check "real current exits 0"        "$RC" 0
-contains "real current shows email" "$OUT" "@"
-run list
-check "real list exits 0"           "$RC" 0
-check "real config unmodified"      "$(sum "$HOME/.claude.json")" "$real_before"
+if [ -f "$HOME/.claude.json" ]; then
+  real_before=$(sum "$HOME/.claude.json")
+  run current
+  check "real current exits 0"        "$RC" 0
+  contains "real current shows email" "$OUT" "@"
+  run list
+  check "real list exits 0"           "$RC" 0
+  check "real config unmodified"      "$(sum "$HOME/.claude.json")" "$real_before"
+else
+  # No login on this machine (a CI runner, or a fresh install). There is nothing
+  # to assert about leaving it alone, so this is a skip rather than a failure.
+  echo "  skipped  no $HOME/.claude.json on this machine"
+fi
 
 echo
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
