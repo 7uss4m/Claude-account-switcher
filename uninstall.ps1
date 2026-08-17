@@ -32,7 +32,11 @@ $stopped = 0
 foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
     $cmd = $p.CommandLine
     if (-not $cmd) { continue }
-    if ($cmd -like '*claude-account-tray.ps1*' -and $p.ProcessId -ne $PID) {
+    if ($p.ProcessId -eq $PID) { continue }
+    # The name must match too: an editor opened on the tray script also has it
+    # in its command line, and killing your editor is not uninstalling.
+    if ($p.Name -notlike 'powershell*' -and $p.Name -notlike 'pwsh*') { continue }
+    if ($cmd -like '*claude-account-tray.ps1*') {
         try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $stopped++ } catch { }
     }
 }

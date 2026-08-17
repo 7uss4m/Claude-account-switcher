@@ -112,8 +112,11 @@ function Protect-Path {
     if ($Directory) {
         $grants = @("*${me}:(OI)(CI)(F)", '*S-1-5-18:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)')
     }
-    $out = & icacls $Path /inheritance:r /grant:r @grants 2>&1
-    if ($LASTEXITCODE -ne 0) { Die ("could not restrict permissions on {0}: {1}" -f $Path, ($out -join ' ')) }
+    # icacls is the one consumer here that rejects forward slashes, and paths
+    # arrive that way whenever CCA_CONFIG_DIR came from a shell that uses them.
+    $target = $Path.Replace('/', '\')
+    $out = & icacls $target /inheritance:r /grant:r @grants 2>&1
+    if ($LASTEXITCODE -ne 0) { Die ("could not restrict permissions on {0}: {1}" -f $target, ($out -join ' ')) }
 }
 
 # JSON text for an object, refusing to write anything ConvertTo-Json truncated.

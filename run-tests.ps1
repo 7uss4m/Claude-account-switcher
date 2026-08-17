@@ -24,8 +24,11 @@ elseif (-not $jq) {
     $failed = 1
 }
 else {
-    $env:SCRIPT = 'bin/claude-account.ps1'
-    & $bash.Source (Join-Path $HERE 'tests/claude-account.test.sh')
+    Set-Location $HERE
+    # Forward slashes: bash cannot stat C:\a\b, and cygpath -m normalizes
+    # C:/a/b to itself, so this one spelling works on both sides.
+    $env:SCRIPT = ($HERE -replace '\\', '/') + '/bin/claude-account.ps1'
+    & $bash.Source (($HERE -replace '\\', '/') + '/tests/claude-account.test.sh')
     if ($LASTEXITCODE -ne 0) { $failed = 1 }
     Remove-Item Env:\SCRIPT -ErrorAction SilentlyContinue
 }

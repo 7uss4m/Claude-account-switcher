@@ -286,6 +286,25 @@ check "rm exits 0"                  "$RC" 0
 check "profile gone"                "$([ -d "$CCA_CONFIG_DIR/auth-profiles/personal" ] && echo yes || echo no)" "no"
 
 echo
+echo "a multi-megabyte identity file still switches"
+teardown
+setup
+run save work
+login_as personal
+run save personal
+# ~/.claude.json grows with project history and pasted content; several MB is
+# ordinary for a heavy user. Windows PowerShell 5.1 parses JSON through
+# JavaScriptSerializer, whose input ceiling PowerShell 7 does not share, so a
+# small fixture cannot tell us whether the port works on a real config.
+head -c 4000000 /dev/urandom | base64 | tr -d '\n' | head -c 3000000 > "$ROOT/blob.txt"
+jq --rawfile blob "$ROOT/blob.txt" '.projects."/big" = {history: [$blob]}' "$CCA_IDENTITY_FILE" > "$ROOT/big.json"
+mv "$ROOT/big.json" "$CCA_IDENTITY_FILE"
+run use work --force-running
+check "big-file switch exits 0"      "$RC" 0
+check "big-file switch took effect"  "$(active)" "uuid-work"
+check "3MB value survived intact"    "$(jq -r '.projects."/big".history[0] | length' "$CCA_IDENTITY_FILE")" "3000000"
+
+echo
 echo "an unrewritable identity file is refused, not truncated"
 teardown
 setup
