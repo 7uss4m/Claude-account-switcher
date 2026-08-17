@@ -1,7 +1,7 @@
 # Claude Account Switcher
 
 Switch between Claude Code accounts without losing any account's credentials — from the
-command line, or from a system-tray icon.
+command line, or from a system-tray icon. Linux and Windows.
 
 Claude Code has no account switcher. `/login` overwrites the stored tokens in place, so
 signing in as a second account discards the first one's credentials and forces a re-login
@@ -29,29 +29,40 @@ restart Claude Code to pick this up.
 
 Two locations, and nothing else:
 
-| Path | Role |
-|---|---|
-| `~/.claude/.credentials.json` | OAuth access + refresh tokens |
-| `~/.claude.json` → `userID`, `oauthAccount` | Cached identity (account UUID, email, org) |
+| | Linux | Windows |
+|---|---|---|
+| OAuth access + refresh tokens | `~/.claude/.credentials.json` | `%USERPROFILE%\.claude\.credentials.json` |
+| Cached identity (account UUID, email, org) | `~/.claude.json` → `userID`, `oauthAccount` | `%USERPROFILE%\.claude.json` → same keys |
 
-Profiles are stored as `~/.claude/auth-profiles/<name>/{credentials.json,identity.json}`,
-directory mode `700`, files `600` — the same protection the live credentials file has.
+Profiles are stored as `~/.claude/auth-profiles/<name>/{credentials.json,identity.json}` —
+mode `700`/`600` on Linux, and on Windows an explicit ACL granting only you, SYSTEM and
+Administrators. Same protection the live credentials file has, on both.
 
 Only those two keys of `~/.claude.json` are ever written. That file also holds your project
 history and MCP configuration, which is left untouched.
 
+**macOS is not supported, and can't be by this design.** Claude Code stores credentials in
+the encrypted Keychain there, not in a file, so there is nothing to snapshot.
+
 ## Requirements
 
-- `bash`, `jq`
-- Linux (the running-session guard reads `/proc`)
-- For the tray: Python 3, GTK 3, and AppIndicator3 bindings
-  - Fedora: `dnf install python3-gobject libappindicator-gtk3`
-  - Debian/Ubuntu: `apt install python3-gi gir1.2-ayatanaappindicator3-0.1`
+**Linux** — `bash`, `jq`, and `/proc` for the running-session guard. For the tray: Python 3,
+GTK 3, and AppIndicator3 bindings.
+
+- Fedora: `dnf install jq python3-gobject libappindicator-gtk3`
+- Debian/Ubuntu: `apt install jq python3-gi gir1.2-ayatanaappindicator3-0.1`
 
 The tray speaks StatusNotifierItem, so it works on KDE Plasma out of the box. On GNOME it
 needs an AppIndicator extension.
 
+**Windows** — nothing. Windows PowerShell 5.1 ships with every supported version of
+Windows, and the port uses only what it and Windows already provide: `ConvertFrom-Json`
+instead of jq, `Win32_Process` instead of `/proc`, WinForms for the tray. Git for Windows
+is needed only to run the test suite.
+
 ## Install
+
+**Linux:**
 
 ```bash
 git clone <this repo> Claude-account-switcher
@@ -61,12 +72,28 @@ cd Claude-account-switcher
 
 `install.sh` symlinks `bin/claude-account` and `bin/claude-account-tray` into
 `~/.local/bin` (override with `BINDIR=`), so `git pull` updates the installed tool with no
-reinstall. It also installs a launcher entry and an autostart entry for the tray; pass
-`--no-autostart` to skip the latter. Nothing is installed system-wide and nothing needs
-root.
+reinstall.
 
-Remove everything with `./uninstall.sh` — which deliberately leaves your saved profiles
-alone and tells you where they are.
+**Windows:**
+
+```powershell
+git clone <this repo> Claude-account-switcher
+cd Claude-account-switcher
+.\install.ps1
+```
+
+`install.ps1` writes `claude-account.cmd` and `claude-account-tray.cmd` shims into
+`~\.local\bin` (override with `$env:CCA_BINDIR`) — shims rather than copies, so `git pull`
+still updates the installed tool, and rather than symlinks, which on Windows need Developer
+Mode or an elevated shell. The shims pass `-ExecutionPolicy Bypass`, so a Restricted
+machine policy needs no changing.
+
+Both installers add a launcher entry and an autostart entry for the tray; pass
+`--no-autostart` / `-NoAutostart` to skip the latter. Nothing is installed system-wide and
+nothing needs root or Administrator.
+
+Remove everything with `./uninstall.sh` or `.\uninstall.ps1` — both deliberately leave your
+saved profiles alone and tell you where they are.
 
 ## Getting started
 
@@ -93,11 +120,16 @@ memory and is unaffected.
 | `use <name> [flags]` | Auto-snapshot the outgoing account, then restore `<name>`. |
 | `rm <name> [--yes]` | Delete a profile. |
 | `sessions [--json]` | PIDs of running Claude Code processes. |
+| `sessions --diagnose` | *(Windows)* How every claude process was classified, and why. |
 
 `use` flags: `--force-running`, `--force-unsaved`, `--force` (both), `--dry-run`.
 
 Exit codes: `0` success, `1` error, `10` blocked because Claude Code is running, `11`
 blocked because the active account has no profile.
+
+Windows uses `bin/claude-account.ps1`, a separate implementation answering the same
+contract — same store layout, same flags, same exit codes, same `--json` shapes. The test
+suite drives either one, so the two cannot drift apart silently.
 
 ## Tray
 
@@ -121,7 +153,12 @@ account means `/login` in a terminal, then **Save current account…**. It never
 sessions either; quitting them stays your decision.
 
 A debounced file monitor keeps the checkmark accurate when you `/login` elsewhere
-(measured: ~1.3s after an external change).
+(measured on Linux: ~1.3s after an external change).
+
+There are two trays — GTK/AppIndicator on Linux, WinForms `NotifyIcon` on Windows — but one
+flow. The guard negotiation is the same function on both, tested against the same thirteen
+scenarios, so a switch started from either tray asks you the same questions in the same
+order.
 
 ## Safety
 
@@ -141,6 +178,18 @@ Claude Code rotates its refresh token as you use it, so a snapshot taken weeks a
 stale. `use` therefore re-snapshots the outgoing account on every switch, keeping each
 profile's tokens current.
 
+Two things are specific to Windows:
+
+- **`~/.claude.json` is verified before it is replaced.** PowerShell's `ConvertTo-Json`
+  defaults to a depth of 2 and does not stringify what it cannot reach — it substitutes
+  `""`. Rewriting that file naively would erase your project history and MCP config
+  silently. Every rewrite is re-read and compared key by key against the original first,
+  and a switch that cannot be written safely is refused with both files untouched.
+- **Guard 2's install paths are inferred, not measured.** The Linux patterns were verified
+  on a real machine; the Windows ones come from the documented install locations. An
+  unrecognized path means the guard silently passes, so run `claude-account sessions
+  --diagnose` once with a session open to confirm it sees yours.
+
 **One thing no test can prove for you:** that Claude Code accepts a restored snapshot after
 the other account has been in use for a while — that depends on server-side token validity,
 not on file mechanics. Your first real switch is the live test. If a restored token is ever
@@ -150,27 +199,48 @@ called.
 ## Tests
 
 ```bash
-./run-tests.sh
+./run-tests.sh      # Linux
+.\run-tests.ps1     # Windows
 ```
 
-106 assertions: 65 for the CLI, 41 for the tray. Both sandbox through `CCA_CONFIG_DIR` and
-`CCA_IDENTITY_FILE` pointed at a temp directory, so your real login is never touched; a
-handful of read-only checks run against the real config and assert it is byte-identical
-afterward.
+`tests/claude-account.test.sh` is the contract, not a bash test: it drives whichever CLI
+`SCRIPT` points at, dispatching a `.ps1` through PowerShell automatically. 72 assertions,
+all of them run against both implementations. The two trays get 41 each, from suites that
+mirror each other scenario for scenario.
 
-The tray suite is headless. `resolve_switch()` is a pure function taking a CLI and a UI
-object, so a stubbed CLI that records argv can verify all nine guard-negotiation paths with
-no display and no tray — including that nothing mutates until every guard is satisfied.
+Everything sandboxes through `CCA_CONFIG_DIR` and `CCA_IDENTITY_FILE` pointed at a temp
+directory, so your real login is never touched; a handful of read-only checks run against
+the real config and assert it is byte-identical afterward, and skip where there is no login
+to read.
+
+Both tray suites are headless. The switch flow is a pure function taking a CLI and a UI
+object, so a stubbed CLI that records argv verifies every guard-negotiation path with no
+display and no tray — including that nothing mutates until every guard is satisfied. The
+Windows one dot-sources the tray without ever loading WinForms.
+
+Guard 2 is tested against a process spawned at a real install path, rather than whatever
+session the developer happened to have open, so it runs unattended. CI runs the Linux
+suites on `ubuntu-latest` and the Windows ones on `windows-latest` under PowerShell 5.1 —
+the version that ships with Windows.
 
 ## Notes
 
+- **WSL is Linux.** Install the bash version inside your WSL distribution and everything
+  works as documented. But WSL and native Windows have different home directories, so they
+  keep entirely separate profile stores and never share profiles — installing on both means
+  saving each account twice, once on each side.
+- On Windows the tray is launched through `powershell.exe -WindowStyle Hidden`, which
+  briefly flashes a console window at login. PowerShell has no windowless host the way
+  Python has `pythonw`.
 - Switch dialogs open without a parent window, so on Wayland they can appear behind other
   windows. If a click seems to do nothing, look for a hidden dialog.
 - Detecting a running Claude Code CLI is harder than it looks, and the naive approaches all
   fail: `pgrep -f claude` matches the unrelated Claude Desktop app, a path pattern matches
   the checking process's own command line, and the native installer names its binary after
   the version (`2.1.233`) rather than `claude` — while the VS Code extension ships its own
-  copy elsewhere. The check resolves `/proc/<pid>/exe` and skips its own PID. See
+  copy elsewhere. The check resolves `/proc/<pid>/exe` and skips its own PID. Windows is
+  worse: there the Desktop app's binary is *also* `claude.exe`, so only the path tells them
+  apart, and `tasklist` reports no paths at all — hence `Win32_Process.ExecutablePath`. See
   [docs/design.md](docs/design.md).
 
 ## License

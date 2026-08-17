@@ -1,8 +1,10 @@
 # claude-account — Claude Code account switcher
 
 **Date:** 2026-08-17
-**Status:** Approved, not yet implemented
+**Status:** Implemented
 **Verified against:** Claude Code 2.1.233, Fedora Linux 44
+
+A Windows port followed; its design is a section of its own near the end of this document.
 
 ## Problem
 
@@ -231,11 +233,146 @@ checking process itself: `pgrep -f` on an install path, `pgrep -af claude` (whic
 matches Claude Desktop), and a `pkill -f` that killed its own shell. Any such check must
 resolve `/proc/<pid>/exe` and skip its own PID.
 
+## Windows port
+
+**Date:** 2026-08-17
+**Status:** Implemented; verified under PowerShell 7 on Linux and in CI, not yet run on a
+real Windows machine.
+
+Windows keeps both auth files as plain files at the same relative paths —
+`%USERPROFILE%\.claude\.credentials.json` and `%USERPROFILE%\.claude.json` — so the premise
+holds unchanged. macOS does not follow: credentials live in the encrypted Keychain there,
+and no file-swap can reach them. The port is Windows-only, deliberately.
+
+### Shape
+
+`bin/claude-account.ps1` is a second implementation, not a shim. It answers the same
+contract — store layout, flags, exit codes `10`/`11`, `--json` shapes — so the tray and the
+test suite treat the two interchangeably.
+
+Three alternatives were rejected:
+
+- **One Python CLI for both platforms** removes the duplicated credential logic, which is
+  the real cost here. But Windows ships no Python, so users would install a runtime to
+  switch accounts, and it would mean rewriting 400 lines of working, tested credential code
+  with no Windows machine to check it on.
+- **Git Bash only** looks cheapest and is weakest: MSYS `/proc` lists only MSYS processes,
+  so guard 2 cannot see `claude.exe` and must call PowerShell anyway; it needs `jq`
+  installed; and it leaves PowerShell and CMD — the default install — unsupported.
+- **WSL only** is free but manages the WSL-side login, not a native install.
+
+Windows PowerShell 5.1 is the floor, since it ships with every supported Windows: no
+ternaries, no `??`, no `-AsHashtable`, no `$IsWindows`. The non-Windows branches in the
+script exist so the contract suite can drive it under `pwsh` on Linux, which is what made
+the port verifiable before any Windows machine touched it.
+
+### Duplication is contained by the suite, not by discipline
+
+`tests/claude-account.test.sh` became the contract both implementations answer to: it
+dispatches a `.ps1` through PowerShell, states owner-only access as a mode on Linux and an
+ACL check on Windows, and skips the real-config section where there is no login. Everything
+it asserts goes through argv, exit codes and files, so it never knows which language is on
+the other side. Two implementations that answer one suite cannot drift silently.
+
+Guard 2 is now tested against a process spawned at a real install path rather than against
+whatever session the developer had open — the old test only passed on a machine that
+happened to be running Claude Code, which no CI runner is.
+
+### Four things PowerShell gets wrong that would have shipped
+
+Each was measured, not assumed:
+
+1. **`ConvertTo-Json` defaults to `-Depth 2`, and past that depth substitutes `""`** rather
+   than stringifying. `~/.claude.json` nests project history and MCP config well past 2, so
+   a naive rewrite is silent destruction, not a visible bug. Writes use `-Depth 100` and
+   capture `-WarningVariable`: if the serializer reports truncation, the write is refused.
+2. **`[System.IO.File]::Replace(src, dst, $null)` throws**, because `$null` marshals to an
+   empty string; `[NullString]::Value` is required. It is the only real atomic replace
+   available — `Move-Item -Force` is delete-then-copy.
+3. **`Set-Content -Encoding UTF8` emits a BOM on 5.1**, which makes the file unreadable to
+   strict JSON parsers. Writes go through `UTF8Encoding($false)`.
+4. **PowerShell wraps anything thrown inside a `ScriptMethod`** in a
+   `MethodInvocationException`, so the tray's `catch [CliError]` never fired: a failing CLI
+   would have taken the tray down instead of opening an error dialog. Handlers unwrap
+   through `Get-CliErrorMessage` and rethrow what they do not recognize.
+
+### An ordering bug the Linux implementation could not expose
+
+`use` copied the credentials and *then* rewrote the identity file. Since `jq` cannot fail
+that write, the bash implementation never reached the bad state. The port can: a refused
+rewrite would have left one account's tokens beside the other's identity — worse than not
+switching at all. The new identity contents are now built and validated before any file is
+touched, and the suite asserts that a refused switch leaves both files byte-identical.
+
+### Guard 2 on Windows, and what is not known about it
+
+`Win32_Process.ExecutablePath` is the counterpart of `/proc/<pid>/exe`. `tasklist` reports
+only image names, and the name is useless twice over: the native installer names its binary
+after the version, and the Desktop app is *also* `claude.exe`, so only the path separates
+them.
+
+The matched paths are **inferred from the documented install locations, not measured** —
+the standard this document sets everywhere else. The failure mode is the dangerous
+direction: an unrecognized path degrades to "no CLI running", so the guard silently passes.
+`sessions --diagnose` therefore prints every process whose path mentions claude and how each
+was classified, so a user can check the guard in one command rather than trust it. This is
+the one part of the port that needs a real machine to confirm.
+
+### Permissions
+
+`chmod 700`/`600` becomes an explicit `icacls` tightening: inheritance broken, access
+granted only to the owner, SYSTEM and Administrators, by well-known SID rather than by name
+because group names are localized. Relying on inherited profile ACLs would give roughly the
+same protection but nothing assertable; an explicit ACL is testable, and the suite tests it.
+
+### Tray
+
+`bin/claude-account-tray.ps1` is a WinForms `NotifyIcon`, and owns no credential logic
+either. `Resolve-Switch` is the same guard negotiation as `resolve_switch`, driven through
+the same thirteen scenarios in `tests/claude-account-tray.test.ps1` — 41 assertions on each
+side, so the two trays are known to ask the same questions in the same order.
+
+Two of the GTK hazards invert on Windows:
+
+- Setting `ToolStripMenuItem.Checked` raises no click event, so the spurious-switch hazard
+  that forced the GTK build-then-connect ordering does not exist here.
+- `FileSystemWatcher` fires on a threadpool thread rather than the UI thread, so the handler
+  only stamps a time and a UI-thread timer performs the rebuild. Same 1s debounce, no
+  cross-thread control access.
+
+Single-instance is a named mutex rather than `Gtk.Application`'s application-id. WinForms is
+loaded lazily inside the UI functions, never at file scope, so the tests can dot-source the
+tray on a machine with no display and no WinForms at all.
+
+### Install
+
+Symlinks need Developer Mode or elevation on Windows, so `install.ps1` writes `.cmd` shims
+instead — which preserves the property the symlinks existed for, that `git pull` updates the
+installed tool. The shims carry `-ExecutionPolicy Bypass`, so a Restricted machine policy
+does not have to be changed. Autostart is a Startup-folder shortcut; the default `BINDIR` is
+`~\.local\bin`, which Claude Code's own native installer already puts on PATH.
+
+### Verification
+
+Everything except the Windows-only surface was verified before shipping, by running the
+contract suite against the port under `pwsh` in a container: 68 of the 72 assertions, the
+other four needing a real login. `Win32_Process`, `icacls`, the `.cmd` shims and 5.1 itself
+are exercised first by CI on `windows-latest`.
+
+Two things CI cannot establish, which need a real machine: that guard 2's install paths
+match a real Claude Code install, and that the tray renders and behaves correctly. Both are
+first-run checks for whoever installs it, and `sessions --diagnose` exists to make the first
+one a single command.
+
 ## Out of scope
 
 No `CLAUDE_CONFIG_DIR` handling, no automated login flow, no TUI, no encryption of the
 stored profiles (they sit at mode `600` under an already-`600` config directory, the same
 protection the live credentials file has).
+
+No macOS: credentials are in the Keychain there, which this design cannot reach. No shared
+store between WSL and native Windows either — they have different home directories, so they
+are simply two installations.
 
 The tray deliberately cannot log in — adding an account means `/login` in a terminal, then
 `Save current account…`. It also never kills running sessions; quitting them stays the
