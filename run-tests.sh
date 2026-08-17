@@ -20,6 +20,23 @@ echo "═══ tray ═══"
 # every exit code against the same suite the bash implementation answers to.
 if command -v pwsh >/dev/null 2>&1; then
   echo
+  echo "═══ PowerShell parse check ═══"
+  # install.ps1 and the tray's WinForms paths are not executed by any suite, so
+  # a syntax error in them would otherwise only surface on a real Windows box.
+  pwsh -NoProfile -Command '
+    $bad = 0
+    Get-ChildItem -Path . -Recurse -Filter *.ps1 | ForEach-Object {
+      $errs = $null
+      $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+      if ($errs.Count) {
+        $bad = 1
+        Write-Host ("  FAIL " + $_.Name)
+        $errs | ForEach-Object { Write-Host ("       line " + $_.Extent.StartLineNumber + ": " + $_.Message) }
+      } else { Write-Host ("  ok   " + $_.Name) }
+    }
+    exit $bad' || rc=1
+
+  echo
   echo "═══ CLI (PowerShell port) ═══"
   SCRIPT="$HERE/bin/claude-account.ps1" "$HERE/tests/claude-account.test.sh" || rc=1
 

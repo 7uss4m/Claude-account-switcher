@@ -35,6 +35,25 @@ jobs:
         run: |
           if (-not (Get-Command jq -ErrorAction SilentlyContinue)) { choco install jq -y --no-progress }
 
+      # install.ps1, uninstall.ps1 and the tray's WinForms paths are not executed
+      # by any suite, so a syntax error in them would otherwise reach a user
+      # before it reached CI.
+      - name: parse every PowerShell file (5.1)
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+            if ($errs.Count) {
+              $bad = 1
+              Write-Host ("FAIL " + $_.FullName)
+              $errs | ForEach-Object { Write-Host ("   line " + $_.Extent.StartLineNumber + ": " + $_.Message) }
+            }
+            else { Write-Host ("ok   " + $_.Name) }
+          }
+          exit $bad
+
       # The contract suite, driving claude-account.ps1 through Windows
       # PowerShell 5.1 -- the version that ships with Windows, and the one the
       # port targets. This is where Win32_Process and icacls are exercised for

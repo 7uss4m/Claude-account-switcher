@@ -259,7 +259,11 @@ function New-TrayIcon {
             (New-Object System.Drawing.RectangleF 0, 0, 32, 32), $fmt)
     }
     finally { $g.Dispose() }
-    return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    # FromHandle does not own the HICON, so it stays valid after the bitmap goes;
+    # the handle lives for the process, which is the icon's lifetime anyway.
+    $icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    $bmp.Dispose()
+    return $icon
 }
 
 # A modal choice with the buttons this flow actually needs. MessageBox only
@@ -289,33 +293,33 @@ function Show-ChoiceDialog {
     $body.SetBounds(12, 36, 436, 62)
     $form.Controls.Add($body)
 
-    $x = 448
-    $index = 0
-    foreach ($label in $Choices) {
+    # Each button records its own index. Reading it back from the form afterwards
+    # (via ActiveControl or DialogResult) cannot distinguish three buttons.
+    $answer = @{ Picked = -1 }
+
+    $width = 120
+    $gap = 8
+    # Commit buttons right-aligned as a group, laid out in the order given, so
+    # they read left to right the way Windows dialogs do.
+    $x = 448 - ($Choices.Count * $width) - (($Choices.Count - 1) * $gap)
+    for ($i = 0; $i -lt $Choices.Count; $i++) {
+        $index = $i
         $b = New-Object System.Windows.Forms.Button
-        $b.Text = $label
-        $b.AutoSize = $false
-        $b.Width = 120
-        $b.Height = 28
-        $x = $x - $b.Width - 8
-        $b.SetBounds($x, 108, $b.Width, $b.Height)
-        $b.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        $b.Tag = $index
+        $b.Text = $Choices[$i]
+        $b.SetBounds($x, 108, $width, 28)
+        $b.add_Click({
+            $answer.Picked = $index
+            $form.Close()
+        }.GetNewClosure())
         $form.Controls.Add($b)
-        if ($index -eq $DefaultIndex) { $form.AcceptButton = $b }
-        $index++
+        if ($i -eq $DefaultIndex) { $form.AcceptButton = $b }
+        if ($i -eq $Choices.Count - 1) { $form.CancelButton = $b }
+        $x = $x + $width + $gap
     }
 
-    $picked = -1
-    $form.add_FormClosing({ }.GetNewClosure())
-    $result = $form.ShowDialog()
-    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
-        foreach ($c in $form.Controls) {
-            if ($c -is [System.Windows.Forms.Button] -and $c -eq $form.ActiveControl) { $picked = $c.Tag }
-        }
-    }
+    $null = $form.ShowDialog()
     $form.Dispose()
-    return $picked
+    return $answer.Picked
 }
 
 function New-WinFormsUi {
