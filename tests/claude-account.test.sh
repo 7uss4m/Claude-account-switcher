@@ -38,10 +38,19 @@ bad()  { FAIL=$((FAIL + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$1"; [ $# -gt 
 check()   { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected [$3] got [$2]"; fi; }
 contains(){ case "$2" in *"$3"*) ok "$1";; *) bad "$1" "output lacked [$3]: $2";; esac; }
 
+# Under Git Bash, bash and PowerShell disagree about paths: bash reads /tmp/x as
+# the user's temp directory, PowerShell as C:\tmp\x. cygpath -m yields the one
+# spelling both accept, C:/Users/.../Temp/x.
+winpath() {
+  if [ "$WINDOWS" -eq 1 ]; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
+SCRIPT_ARG=$(winpath "$SCRIPT")
+
 # Runs the tool, capturing combined output in $OUT and status in $RC.
 run() {
   if [ -n "$PS_HOST" ]; then
-    OUT=$("$PS_HOST" -NoProfile -File "$SCRIPT" "$@" 2>&1)
+    OUT=$("$PS_HOST" -NoProfile -File "$SCRIPT_ARG" "$@" 2>&1)
   else
     OUT=$("$SCRIPT" "$@" 2>&1)
   fi
@@ -50,7 +59,7 @@ run() {
 }
 
 setup() {
-  ROOT=$(mktemp -d /tmp/cca-test.XXXXXX)
+  ROOT=$(winpath "$(mktemp -d /tmp/cca-test.XXXXXX)")
   export CCA_CONFIG_DIR="$ROOT/.claude"
   export CCA_IDENTITY_FILE="$ROOT/.claude.json"
   mkdir -p "$CCA_CONFIG_DIR"
