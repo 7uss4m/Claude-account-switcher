@@ -228,6 +228,30 @@ $ui = Invoke-Scenario 'save fails during guard 3' `
     @('use work --dry-run', 'current --json', 'save dup --force') $false $null
 Check '  error shown' $ui.Errors @('profile exists')
 
+# A dead profile is marked in the menu, so it is visible before it is clicked.
+[Console]::Out.WriteLine('')
+[Console]::Out.WriteLine('profile labels')
+Check '  healthy profile' `
+    (Get-ProfileLabel ([PSCustomObject]@{ name = 'work'; email = 'a@b.c'; usable = $true })) `
+    'work   a@b.c'
+Check '  blanked profile marked' `
+    (Get-ProfileLabel ([PSCustomObject]@{ name = 'abd'; email = 'a@b.c'; usable = $false })) `
+    'abd   a@b.c   (no token - re-save)'
+Check '  usable defaults to true' `
+    (Get-ProfileLabel ([PSCustomObject]@{ name = 'work'; email = 'a@b.c' })) `
+    'work   a@b.c'
+Check '  missing email omitted' `
+    (Get-ProfileLabel ([PSCustomObject]@{ name = 'work'; usable = $true })) `
+    'work'
+
+# Selecting a dead profile surfaces the CLI's explanation and mutates nothing.
+$ui = Invoke-Scenario 'dead target refused' `
+    @((Resp 1 '' "profile 'work' holds no usable token - ... save work --force")) `
+    (New-FakeUi) `
+    @('use work --dry-run') $false
+Check '  explanation reached the user' ($ui.Errors[0] -like '*no usable token*') $true
+Check '  no success notice' $ui.Notices.Count 0
+
 # Cli surfaces malformed JSON as CliError rather than crashing the tray.
 $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('cca-tray.' + [System.IO.Path]::GetRandomFileName())
 $null = New-Item -ItemType Directory -Path $dir -Force

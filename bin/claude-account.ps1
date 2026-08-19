@@ -219,6 +219,35 @@ function Get-Field {
 
 function Get-Identity { return (Read-JsonFile $IDENTITY) }
 
+# True when a credentials file holds a token that can actually be used.
+#
+# When a refresh fails, Claude Code rewrites the live credentials with
+# accessToken and refreshToken emptied and expiresAt zeroed, leaving scopes,
+# subscriptionType and refreshTokenExpiresAt in place. The file still exists and
+# still parses, so "it exists" is not a sufficient check: copying that state over
+# a working profile destroys it.
+function Test-UsableToken {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $o = Read-JsonFile $Path
+    if ($null -eq $o) { return $false }
+    if ($o.PSObject.Properties.Name -contains 'claudeAiOauth') { $o = $o.claudeAiOauth }
+    if ($null -eq $o) { return $false }
+    return (((Get-Field $o 'accessToken').Length -gt 0) -and
+            ((Get-Field $o 'refreshToken').Length -gt 0))
+}
+
+# Copy the live credentials into a profile, keeping one previous generation
+# beside it. There is no other copy of a profile's tokens anywhere, so an
+# overwrite that turns out to be wrong is otherwise unrecoverable.
+function Copy-CredentialSnapshot {
+    param([string]$Dest)
+    if (Test-Path -LiteralPath $Dest -PathType Leaf) {
+        Copy-FileAtomic -From $Dest -To ($Dest -replace '\.json$', '.prev.json')
+    }
+    Copy-FileAtomic -From $CREDS -To $Dest
+}
+
 function Get-ActiveUuid {
     return (Get-Field (Get-Identity) 'oauthAccount.accountUuid')
 }
@@ -400,6 +429,9 @@ function Invoke-Save {
     if (-not (Test-Path -LiteralPath $CREDS -PathType Leaf)) {
         Die ("no credentials file at {0} - you are logged out; run claude and /login first" -f $CREDS)
     }
+    if (-not (Test-UsableToken $CREDS)) {
+        Die ("the live credentials at {0} hold no usable token - Claude Code is logged out, or its session expired and could not be refreshed. Run claude and /login first; saving now would store an empty token." -f $CREDS)
+    }
     if (-not (Get-ActiveUuid)) {
         Die ("no oauthAccount in {0} - cannot identify the logged-in account" -f $IDENTITY)
     }
@@ -418,7 +450,7 @@ function Invoke-Save {
     Protect-Path $STORE -Directory
     Protect-Path $d -Directory
 
-    Copy-FileAtomic -From $CREDS -To (Join-Path $d 'credentials.json')
+    Copy-CredentialSnapshot -Dest (Join-Path $d 'credentials.json')
     Save-IdentitySnapshot -Dest (Join-Path $d 'identity.json')
 
     Out-Line ("saved '{0}' - {1}" -f $name, (Get-ActiveDescription))
@@ -444,6 +476,7 @@ function Invoke-List {
                 org    = (Get-ProfileField $name 'oauthAccount.organizationName')
                 uuid   = (Get-ProfileField $name 'oauthAccount.accountUuid')
                 active = ($name -eq $cur -and $cur -ne '')
+                usable = [bool](Test-UsableToken (Join-Path (Get-ProfileDir $name) 'credentials.json'))
             }
         }
         $active = $null
@@ -458,7 +491,11 @@ function Invoke-List {
         $email = Get-ProfileField $name 'oauthAccount.emailAddress'
         if (-not $email) { $email = '?' }
         $org = Get-ProfileField $name 'oauthAccount.organizationName'
-        Out-Line ('{0} {1,-14} {2,-34} {3}' -f $mark, $name, $email, $org)
+        $note = ''
+        if (-not (Test-UsableToken (Join-Path (Get-ProfileDir $name) 'credentials.json'))) {
+            $note = '  (no token - re-save it)'
+        }
+        Out-Line ('{0} {1,-14} {2,-34} {3}{4}' -f $mark, $name, $email, $org, $note)
     }
     if ($names.Count -eq 0) { Out-Line ("no profiles yet - run: {0} save <name>" -f $PROG) }
 
@@ -485,6 +522,7 @@ function Invoke-Current {
         if ($cur) { $profile = $cur }
         Out-Line (ConvertTo-SafeJson ([PSCustomObject]@{
             logged_out = [bool]$loggedOut
+            usable     = [bool](Test-UsableToken $CREDS)
             email      = (Get-Field $id 'oauthAccount.emailAddress')
             org        = (Get-Field $id 'oauthAccount.organizationName')
             uuid       = $uuid
@@ -499,6 +537,11 @@ function Invoke-Current {
     }
     if (-not $uuid) {
         Out-Line ('logged out - no oauthAccount in {0}' -f $IDENTITY)
+        return
+    }
+    if (-not (Test-UsableToken $CREDS)) {
+        Out-Line ('session expired - {0} is still the cached account, but its tokens were cleared' -f (Get-ActiveDescription))
+        Out-Line ('run claude and /login again, then: {0} save <name> --force' -f $PROG)
         return
     }
     if ($cur) {
@@ -529,6 +572,9 @@ function Invoke-Use {
     }
     Assert-Name $name
     Assert-Profile $name
+    if (-not (Test-UsableToken (Join-Path (Get-ProfileDir $name) 'credentials.json'))) {
+        Die ("profile '{0}' holds no usable token - it was saved while logged out, or blanked by a failed refresh. Restoring it would leave you logged out. Run claude, /login as that account, then: {1} save {0} --force" -f $name, $PROG)
+    }
 
     $uuid = Get-ActiveUuid
     $cur = Get-ActiveProfile $uuid
@@ -559,7 +605,14 @@ function Invoke-Use {
 
     if ($dry) {
         Out-Line ('dry run - nothing changed ({0} CLI process(es) detected)' -f $pids.Count)
-        if ($cur) { Out-Line ("  refresh snapshot of '{0}' from the live files" -f $cur) }
+        if ($cur) {
+            if (Test-UsableToken $CREDS) {
+                Out-Line ("  refresh snapshot of '{0}' from the live files" -f $cur)
+            }
+            else {
+                Out-Line ("  leave profile '{0}' unchanged (live credentials hold no usable token)" -f $cur)
+            }
+        }
         Out-Line ('  {0} -> {1}' -f (Join-Path (Get-ProfileDir $name) 'credentials.json'), $CREDS)
         Out-Line ('  set userID + oauthAccount in {0} from {1}' -f $IDENTITY, (Join-Path (Get-ProfileDir $name) 'identity.json'))
         return
@@ -572,9 +625,21 @@ function Invoke-Use {
 
     # Refresh the outgoing profile: Claude Code rotates the refresh token as you
     # use it, so a snapshot taken at `save` time goes stale.
-    if ($cur -and (Test-Path -LiteralPath $CREDS -PathType Leaf)) {
-        Copy-FileAtomic -From $CREDS -To (Join-Path (Get-ProfileDir $cur) 'credentials.json')
-        Save-IdentitySnapshot -Dest (Join-Path (Get-ProfileDir $cur) 'identity.json')
+    #
+    # Unless the live credentials have been blanked by a failed refresh, in which
+    # case the snapshot is skipped entirely: switching away from a dead session is
+    # exactly when you need it to work, and must not cost you the profile.
+    $snapped = $false
+    if ($cur) {
+        if (Test-UsableToken $CREDS) {
+            Copy-CredentialSnapshot -Dest (Join-Path (Get-ProfileDir $cur) 'credentials.json')
+            Save-IdentitySnapshot -Dest (Join-Path (Get-ProfileDir $cur) 'identity.json')
+            $snapped = $true
+        }
+        else {
+            Err-Line ("{0}: the live credentials hold no usable token, so profile '{1}' was left unchanged." -f $PROG, $cur)
+            Err-Line '       Its stored token is whatever was last saved; re-save it after you /login again.'
+        }
     }
 
     Copy-FileAtomic -From (Join-Path (Get-ProfileDir $name) 'credentials.json') -To $CREDS
@@ -584,7 +649,7 @@ function Invoke-Use {
     $email = Get-Field $id 'oauthAccount.emailAddress'
     if (-not $email) { $email = 'unknown' }
     $org = Get-Field $id 'oauthAccount.organizationName'
-    if ($cur) { Out-Line ("refreshed snapshot of '{0}'" -f $cur) }
+    if ($snapped) { Out-Line ("refreshed snapshot of '{0}'" -f $cur) }
     $suffix = ''
     if ($org) { $suffix = ' ({0})' -f $org }
     Out-Line ("now '{0}' - {1}{2}" -f $name, $email, $suffix)

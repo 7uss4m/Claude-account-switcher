@@ -102,6 +102,20 @@ class Cli:
         return self._run("save", name, "--force")
 
 
+def profile_label(p):
+    """Menu label for one profile.
+
+    A profile whose stored token has been blanked by a failed refresh is marked, so a
+    dead profile is visible before it is clicked rather than only after.
+    """
+    label = p["name"]
+    if p.get("email"):
+        label += f"   {p['email']}"
+    if not p.get("usable", True):
+        label += "   (no token \u2014 re-save)"
+    return label
+
+
 def resolve_switch(cli, name, ui):
     """Switch to `name`, negotiating each guard through `ui`.
 
@@ -332,10 +346,7 @@ class Tray:
         items = []
         group = None
         for p in profiles:
-            label = p["name"]
-            if p.get("email"):
-                label += f"   {p['email']}"
-            item = Gtk.RadioMenuItem(label=label)
+            item = Gtk.RadioMenuItem(label=profile_label(p))
             if group is None:
                 group = item
             else:

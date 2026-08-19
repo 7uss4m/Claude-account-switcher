@@ -160,6 +160,27 @@ function New-Cli {
     return $cli
 }
 
+# Menu label for one profile.
+#
+# A profile whose stored token has been blanked by a failed refresh is marked, so a
+# dead profile is visible before it is clicked rather than only after. ASCII hyphen,
+# like every other string in this file: PowerShell 5.1's console encoding mangles
+# the em-dash the GTK tray can use.
+function Get-ProfileLabel {
+    param($Profile)
+    $label = Get-Prop $Profile 'name'
+    $email = Get-Prop $Profile 'email'
+    if ($email) { $label = '{0}   {1}' -f $label, $email }
+    # Absent means usable: an older CLI that predates the field must not have every
+    # profile painted as dead.
+    $usable = $true
+    if ($Profile.PSObject.Properties.Name -contains 'usable') {
+        $usable = [bool]$Profile.usable
+    }
+    if (-not $usable) { $label = '{0}   (no token - re-save)' -f $label }
+    return $label
+}
+
 function Resolve-Switch {
     <#
       Switch to $Name, negotiating each guard through $Ui.
@@ -472,10 +493,7 @@ function Start-Tray {
             }
             else {
                 foreach ($p in $profiles) {
-                    $label = Get-Prop $p 'name'
-                    $email = Get-Prop $p 'email'
-                    if ($email) { $label = '{0}   {1}' -f $label, $email }
-                    $item = $menu.Items.Add($label)
+                    $item = $menu.Items.Add((Get-ProfileLabel $p))
                     # Unlike GTK's RadioMenuItem, setting Checked here raises no
                     # click event, so there is no spurious-switch hazard to guard.
                     $item.Checked = [bool](Get-Prop $p 'active')

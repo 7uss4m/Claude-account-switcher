@@ -77,6 +77,31 @@ atomic_write() {
 
 atomic_copy() { atomic_write "$2" < "$1"; }
 
+# True when a credentials file holds a token that can actually be used.
+#
+# When a refresh fails, Claude Code rewrites the live credentials with
+# accessToken and refreshToken emptied and expiresAt zeroed, leaving scopes,
+# subscriptionType and refreshTokenExpiresAt in place. The file still exists and
+# still parses, so "it exists" is not a sufficient check: copying that state over
+# a working profile destroys it, which is exactly what happened on 2026-08-19.
+has_usable_token() {
+  [ -f "$1" ] || return 1
+  jq -e '(.claudeAiOauth // .) as $o
+         | (($o.accessToken // "") | length) > 0
+           and (($o.refreshToken // "") | length) > 0' "$1" >/dev/null 2>&1
+}
+
+# Copy the live credentials into a profile, keeping one previous generation
+# beside it. There is no other copy of a profile's tokens anywhere, so an
+# overwrite that turns out to be wrong is otherwise unrecoverable.
+snapshot_credentials() {
+  local dest=$1
+  if [ -f "$dest" ]; then
+    atomic_copy "$dest" "${dest%.json}.prev.json"
+  fi
+  atomic_copy "$CREDS" "$dest"
+}
+
 valid_name() {
   case $1 in
     . | ..) return 1 ;;
@@ -182,6 +207,8 @@ cmd_save() {
 
   [ -f "$CREDS" ] ||
     die "no credentials file at $CREDS — you are logged out; run claude and /login first"
+  has_usable_token "$CREDS" ||
+    die "the live credentials at $CREDS hold no usable token — Claude Code is logged out, or its session expired and could not be refreshed. Run claude and /login first; saving now would store an empty token."
   [ -n "$(active_uuid)" ] ||
     die "no oauthAccount in $IDENTITY — cannot identify the logged-in account"
 
@@ -193,7 +220,7 @@ cmd_save() {
 
   mkdir -p "$d"
   chmod 700 "$STORE" "$d"
-  atomic_copy "$CREDS" "$d/credentials.json"
+  snapshot_credentials "$d/credentials.json"
   jq '{userID: .userID, oauthAccount: .oauthAccount}' "$IDENTITY" |
     atomic_write "$d/identity.json"
 
@@ -209,7 +236,7 @@ cmd_list() {
     esac
   done
 
-  local uuid cur name mark email org found=0
+  local uuid cur name mark email org note found=0
   uuid=$(active_uuid)
   cur=$(active_profile "$uuid")
 
@@ -221,7 +248,9 @@ cmd_list() {
             --arg org "$(prof_field "$name" '.oauthAccount.organizationName')" \
             --arg uuid "$(prof_field "$name" '.oauthAccount.accountUuid')" \
             --argjson active "$(if [ "$name" = "$cur" ]; then echo true; else echo false; fi)" \
-            '{name: $name, email: $email, org: $org, uuid: $uuid, active: $active}'
+            --argjson usable "$(if has_usable_token "$(profile_dir "$name")/credentials.json"; then echo true; else echo false; fi)" \
+            '{name: $name, email: $email, org: $org, uuid: $uuid, active: $active,
+              usable: $usable}'
     done < <(profile_names) |
       jq -s --arg cur "$cur" '{active: (if $cur == "" then null else $cur end), profiles: .}'
     return 0
@@ -233,7 +262,8 @@ cmd_list() {
     [ "$name" = "$cur" ] && mark='*' || mark=' '
     email=$(prof_field "$name" '.oauthAccount.emailAddress')
     org=$(prof_field "$name" '.oauthAccount.organizationName')
-    printf '%s %-14s %-34s %s\n' "$mark" "$name" "${email:-?}" "${org:-}"
+    if has_usable_token "$(profile_dir "$name")/credentials.json"; then note=''; else note='  (no token — re-save it)'; fi
+    printf '%s %-14s %-34s %s%s\n' "$mark" "$name" "${email:-?}" "${org:-}" "$note"
   done < <(profile_names)
   [ "$found" -eq 1 ] || echo "no profiles yet — run: $PROG save <name>"
 
@@ -257,12 +287,13 @@ cmd_current() {
     { [ -f "$CREDS" ] && [ -n "$juuid" ]; } || jout=true
     jcur=$(active_profile "$juuid")
     jq -n --argjson logged_out "$jout" \
+          --argjson usable "$(if has_usable_token "$CREDS"; then echo true; else echo false; fi)" \
           --arg email "$(id_field '.oauthAccount.emailAddress')" \
           --arg org "$(id_field '.oauthAccount.organizationName')" \
           --arg uuid "$juuid" \
           --arg profile "$jcur" \
-          '{logged_out: $logged_out, email: $email, org: $org, uuid: $uuid,
-            profile: (if $profile == "" then null else $profile end)}'
+          '{logged_out: $logged_out, usable: $usable, email: $email, org: $org,
+            uuid: $uuid, profile: (if $profile == "" then null else $profile end)}'
     return 0
   fi
 
@@ -273,6 +304,13 @@ cmd_current() {
   local uuid cur
   uuid=$(active_uuid)
   [ -n "$uuid" ] || { echo "logged out — no oauthAccount in $IDENTITY"; return 0; }
+
+  if ! has_usable_token "$CREDS"; then
+    printf 'session expired — %s is still the cached account, but its tokens were cleared\n' \
+      "$(describe_active)"
+    printf 'run claude and /login again, then: %s save <name> --force\n' "$PROG"
+    return 0
+  fi
 
   cur=$(active_profile "$uuid")
   if [ -n "$cur" ]; then
@@ -296,6 +334,8 @@ cmd_use() {
   done
   require_name "$name"
   require_profile "$name"
+  has_usable_token "$(profile_dir "$name")/credentials.json" ||
+    die "profile '$name' holds no usable token — it was saved while logged out, or blanked by a failed refresh. Restoring it would leave you logged out. Run claude, /login as that account, then: $PROG save $name --force"
 
   local uuid cur target_uuid
   uuid=$(active_uuid)
@@ -330,7 +370,13 @@ cmd_use() {
 
   if [ "$dry" -eq 1 ]; then
     printf 'dry run — nothing changed (%s CLI process(es) detected)\n' "$count"
-    [ -n "$cur" ] && printf "  refresh snapshot of '%s' from the live files\n" "$cur"
+    if [ -n "$cur" ]; then
+      if has_usable_token "$CREDS"; then
+        printf "  refresh snapshot of '%s' from the live files\n" "$cur"
+      else
+        printf "  leave profile '%s' unchanged (live credentials hold no usable token)\n" "$cur"
+      fi
+    fi
     printf '  %s -> %s\n' "$(profile_dir "$name")/credentials.json" "$CREDS"
     printf '  set userID + oauthAccount in %s from %s\n' "$IDENTITY" "$(profile_dir "$name")/identity.json"
     return 0
@@ -338,10 +384,22 @@ cmd_use() {
 
   # Refresh the outgoing profile: Claude Code rotates the refresh token as you
   # use it, so a snapshot taken at `save` time goes stale.
-  if [ -n "$cur" ] && [ -f "$CREDS" ]; then
-    atomic_copy "$CREDS" "$(profile_dir "$cur")/credentials.json"
-    jq '{userID: .userID, oauthAccount: .oauthAccount}' "$IDENTITY" |
-      atomic_write "$(profile_dir "$cur")/identity.json"
+  #
+  # Unless the live credentials have been blanked by a failed refresh, in which
+  # case the snapshot is skipped entirely: switching away from a dead session is
+  # exactly when you need it to work, and must not cost you the profile.
+  local snapped=0
+  if [ -n "$cur" ]; then
+    if has_usable_token "$CREDS"; then
+      snapshot_credentials "$(profile_dir "$cur")/credentials.json"
+      jq '{userID: .userID, oauthAccount: .oauthAccount}' "$IDENTITY" |
+        atomic_write "$(profile_dir "$cur")/identity.json"
+      snapped=1
+    else
+      printf "%s: the live credentials hold no usable token, so profile '%s' was left unchanged.\n" \
+        "$PROG" "$cur" >&2
+      printf "       Its stored token is whatever was last saved; re-save it after you /login again.\n" >&2
+    fi
   fi
 
   atomic_copy "$(profile_dir "$name")/credentials.json" "$CREDS"
@@ -351,7 +409,7 @@ cmd_use() {
   local email org
   email=$(id_field '.oauthAccount.emailAddress')
   org=$(id_field '.oauthAccount.organizationName')
-  [ -n "$cur" ] && printf "refreshed snapshot of '%s'\n" "$cur"
+  [ "$snapped" -eq 1 ] && printf "refreshed snapshot of '%s'\n" "$cur"
   printf "now '%s' — %s%s\n" "$name" "${email:-unknown}" \
     "$([ -n "$org" ] && printf ' (%s)' "$org")"
   echo "restart Claude Code to pick this up."

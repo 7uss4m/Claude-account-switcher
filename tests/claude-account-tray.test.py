@@ -305,6 +305,33 @@ ui = scenario(
 )
 check("  error shown", ui.errors, ["profile exists"])
 
+# A dead profile is marked in the menu, so it is visible before it is clicked.
+print("\nprofile labels")
+check("  healthy profile",
+      tray.profile_label({"name": "work", "email": "a@b.c", "usable": True}),
+      "work   a@b.c")
+check("  blanked profile marked",
+      tray.profile_label({"name": "abd", "email": "a@b.c", "usable": False}),
+      "abd   a@b.c   (no token \u2014 re-save)")
+check("  usable defaults to true",
+      tray.profile_label({"name": "work", "email": "a@b.c"}),
+      "work   a@b.c")
+check("  missing email omitted",
+      tray.profile_label({"name": "work", "usable": True}),
+      "work")
+
+# Selecting a dead profile surfaces the CLI's explanation and mutates nothing.
+ui = scenario(
+    "dead target refused",
+    [{"rc": 1, "err": "profile 'work' holds no usable token - ... save work --force"}],
+    FakeUi(),
+    ["use work --dry-run"],
+    False,
+)
+contains_err = "no usable token" in (ui.errors[0] if ui.errors else "")
+check("  explanation reached the user", contains_err, True)
+check("  no success notice", ui.notices, [])
+
 # Cli surfaces malformed JSON as CliError rather than crashing the tray.
 with tempfile.TemporaryDirectory(prefix="cca-tray.") as td:
     stub = Stub(td, [{"rc": 0, "out": "not json"}])

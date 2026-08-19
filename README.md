@@ -156,13 +156,14 @@ A debounced file monitor keeps the checkmark accurate when you `/login` elsewher
 (measured on Linux: ~1.3s after an external change).
 
 There are two trays — GTK/AppIndicator on Linux, WinForms `NotifyIcon` on Windows — but one
-flow. The guard negotiation is the same function on both, tested against the same thirteen
+flow. The guard negotiation is the same function on both, tested against the same
 scenarios, so a switch started from either tray asks you the same questions in the same
-order.
+order. Both mark a profile whose stored token has been blanked, so a dead profile is visible
+before you click it.
 
 ## Safety
 
-Five guards, in the order you'll meet them:
+Six guards, in the order you'll meet them:
 
 1. **`/logout` is never called**, so no snapshot is invalidated server-side.
 2. **Switching is refused while Claude Code is running.** A live session rewrites
@@ -173,10 +174,20 @@ Five guards, in the order you'll meet them:
 4. **Writes are atomic** — temp file in the same directory, `chmod 600`, then `rename`. A
    crash mid-switch leaves the previous file intact.
 5. **A logged-out state is reported, not treated as an error.**
+6. **A blanked credentials file never overwrites a good snapshot.** When a refresh fails,
+   Claude Code empties `accessToken` and `refreshToken` in place, leaving the file present
+   and parseable — so "the file exists" is not enough. `save` refuses that state, and `use`
+   skips the outgoing snapshot rather than storing it, because switching away from a dead
+   session is exactly when you need it to work and must not cost you the profile you left.
 
 Claude Code rotates its refresh token as you use it, so a snapshot taken weeks ago goes
 stale. `use` therefore re-snapshots the outgoing account on every switch, keeping each
 profile's tokens current.
+
+Every overwrite of a profile's credentials keeps the previous generation beside it as
+`credentials.prev.json`, so a wrong overwrite can be undone by hand. A profile whose stored
+token has been blanked is listed as `(no token — re-save it)` and refused as a switch
+target, rather than logging you out when you select it.
 
 Two things are specific to Windows:
 
@@ -190,11 +201,27 @@ Two things are specific to Windows:
   unrecognized path means the guard silently passes, so run `claude-account sessions
   --diagnose` once with a session open to confirm it sees yours.
 
-**One thing no test can prove for you:** that Claude Code accepts a restored snapshot after
-the other account has been in use for a while — that depends on server-side token validity,
-not on file mechanics. Your first real switch is the live test. If a restored token is ever
-rejected, recovery is just `/login` again; nothing is lost, because `/logout` is never
-called.
+### When a restored snapshot is rejected
+
+This has happened, so it is worth stating plainly rather than as a hypothetical. A snapshot
+can be refused when you restore it, with:
+
+```
+Failed to authenticate: OAuth session expired and could not be refreshed
+```
+
+Claude Code rotates its refresh token as you work and the server invalidates the superseded
+one, so a snapshot taken *before* a rotation can be rejected even with weeks left on its
+nominal expiry — the observed case still had 27 days. No local check can predict this;
+validity is server-side.
+
+**Recovery costs nothing:** `/login` again, then `save <name> --force`. Nothing is lost,
+because the tool never calls `/logout`.
+
+**The habit that avoids it:** run `save <name> --force` before you `/login` elsewhere, or
+leave an account with `use` — which re-snapshots on the way out — rather than `/login`,
+which bypasses the tool entirely. A snapshot is only as fresh as the last time the tool saw
+that account.
 
 ## Tests
 
@@ -204,9 +231,9 @@ called.
 ```
 
 `tests/claude-account.test.sh` is the contract, not a bash test: it drives whichever CLI
-`SCRIPT` points at, dispatching a `.ps1` through PowerShell automatically. 72 assertions,
-all of them run against both implementations. The two trays get 41 each, from suites that
-mirror each other scenario for scenario.
+`SCRIPT` points at, dispatching a `.ps1` through PowerShell automatically. 99 assertions,
+all of them run against both implementations. Each tray gets its own headless suite of
+matching scenarios — 49 on Linux — mirroring each other scenario for scenario.
 
 Everything sandboxes through `CCA_CONFIG_DIR` and `CCA_IDENTITY_FILE` pointed at a temp
 directory, so your real login is never touched; a handful of read-only checks run against

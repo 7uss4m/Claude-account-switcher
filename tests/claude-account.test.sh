@@ -340,6 +340,98 @@ else
   echo "  skipped  this jq cannot parse a 110-deep fixture"
 fi
 
+
+echo
+echo "a blanked credentials file must never overwrite a good snapshot"
+teardown
+setup
+# Claude Code's state after a refresh it could not complete: the tokens are
+# emptied and expiresAt zeroed, but the surrounding metadata is left intact.
+# Copying that over a working profile is how a real snapshot was destroyed on
+# 2026-08-19, so "the file exists" is not a sufficient check.
+blank_credentials() {
+  cat > "$CCA_CONFIG_DIR/.credentials.json" <<'EOF'
+{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,
+"refreshTokenExpiresAt":1789477059690,"scopes":["user:inference"],
+"subscriptionType":"team"}}
+EOF
+  chmod 600 "$CCA_CONFIG_DIR/.credentials.json"
+}
+
+run save work
+good_work=$(sum "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json")
+login_as personal
+run save personal
+good_personal=$(sum "$CCA_CONFIG_DIR/auth-profiles/personal/credentials.json")
+
+blank_credentials                    # the refresh fails while 'personal' is live
+run save brandnew
+check "save refuses blanked creds"   "$RC" 1
+contains "says no usable token"      "$OUT" "no usable token"
+check "no profile created"           "$([ -d "$CCA_CONFIG_DIR/auth-profiles/brandnew" ] && echo yes || echo no)" "no"
+
+run save personal --force
+check "save --force also refuses"    "$RC" 1
+check "existing profile untouched"   "$(sum "$CCA_CONFIG_DIR/auth-profiles/personal/credentials.json")" "$good_personal"
+
+# The point of the fix: escaping a dead session must still work, and must not
+# take the outgoing profile down with it.
+run use work --force-running
+check "switch still succeeds"        "$RC" 0
+contains "warns about the skip"      "$OUT" "no usable token"
+contains "names what it left alone"  "$OUT" "unchanged"
+check "outgoing profile intact"      "$(sum "$CCA_CONFIG_DIR/auth-profiles/personal/credentials.json")" "$good_personal"
+check "switch actually happened"     "$(active)" "uuid-work"
+check "live creds are work's"        "$(sum "$CCA_CONFIG_DIR/.credentials.json")" "$good_work"
+
+echo
+echo "a dead profile is visible, and refused as a target"
+teardown
+setup
+run save work
+login_as personal
+run save personal
+# Blank the *stored* profile, the state 'abd' was left in.
+jq '.claudeAiOauth.accessToken = "" | .claudeAiOauth.refreshToken = "" | .claudeAiOauth.expiresAt = 0' \
+  "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json" > "$ROOT/dead.json"
+mv "$ROOT/dead.json" "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json"
+
+run list
+contains "list marks the dead one"   "$OUT" "no token"
+run list --json
+check "json flags unusable"          "$(printf '%s' "$OUT" | jq -r '.profiles[] | select(.name == "work") | .usable')" "false"
+check "json keeps healthy usable"    "$(printf '%s' "$OUT" | jq -r '.profiles[] | select(.name == "personal") | .usable')" "true"
+
+before_id=$(sum "$CCA_IDENTITY_FILE"); before_cr=$(sum "$CCA_CONFIG_DIR/.credentials.json")
+run use work --force-running
+check "refuses a dead target"        "$RC" 1
+contains "explains how to fix it"    "$OUT" "save work --force"
+check "identity untouched"           "$(sum "$CCA_IDENTITY_FILE")" "$before_id"
+check "credentials untouched"        "$(sum "$CCA_CONFIG_DIR/.credentials.json")" "$before_cr"
+run use work --force-running --dry-run
+check "dry-run refuses it too"       "$RC" 1
+
+echo
+echo "one previous generation is kept when a profile is overwritten"
+teardown
+setup
+run save work
+gen1=$(sum "$CCA_CONFIG_DIR/auth-profiles/work/credentials.json")
+login_as work 2                      # Claude Code rotated the token
+run save work --force
+check "overwrite exits 0"            "$RC" 0
+check "previous generation kept"     "$(sum "$CCA_CONFIG_DIR/auth-profiles/work/credentials.prev.json")" "$gen1"
+check "prev generation owner-only"   "$(protected "$CCA_CONFIG_DIR/auth-profiles/work/credentials.prev.json" 600)" "owner-only"
+run list --json
+check "prev is not itself a profile" "$(printf '%s' "$OUT" | jq -r '.profiles | length')" "1"
+
+login_as personal
+run save personal
+gen_p=$(sum "$CCA_CONFIG_DIR/auth-profiles/personal/credentials.json")
+login_as personal 3
+run use work --force-running
+check "auto-snapshot kept a prev"    "$(sum "$CCA_CONFIG_DIR/auth-profiles/personal/credentials.prev.json")" "$gen_p"
+
 teardown
 
 echo

@@ -104,6 +104,11 @@ These are the reason the tool exists rather than a pair of `cp` commands.
    into place. A crash mid-switch leaves the previous file intact.
 5. **A logged-out state is normal.** A missing `.credentials.json` is reported, not
    treated as an error.
+6. **Never write a blanked token over a good snapshot.** A credentials file that exists
+   and parses can still hold empty tokens — the state Claude Code leaves after a failed
+   refresh. `save` refuses it, `use` skips the outgoing snapshot rather than storing it,
+   and a profile already holding a blank token is refused as a switch target. See the
+   postmortem near the end. Unconditional, no override.
 
 The two overrides are separate flags — `--force-running` and `--force-unsaved` — because
 guard 2 fires during nearly every test run (a live CLI session is the normal development
@@ -363,6 +368,33 @@ Two things CI cannot establish, which need a real machine: that guard 2's instal
 match a real Claude Code install, and that the tray renders and behaves correctly. Both are
 first-run checks for whoever installs it, and `sessions --diagnose` exists to make the first
 one a single command.
+
+## Postmortem: a destroyed snapshot (2026-08-19)
+
+A restored snapshot was rejected with *"OAuth session expired and could not be refreshed"*.
+The account had been left via `/login` rather than `use`, so nothing captured the refresh
+token Claude Code rotated to in the meantime; the stored one had been superseded and was
+refused server-side, though its `refreshTokenExpiresAt` still had 27 days left. That part is
+not a defect in this tool — a snapshot is only as fresh as the last time the tool saw the
+account — but it is the cost of the design and belongs in the README, which now says so.
+
+The defect was what happened next. On a failed refresh Claude Code rewrites the live
+credentials with `accessToken` and `refreshToken` emptied and `expiresAt` zeroed, leaving
+`scopes`, `subscriptionType` and `refreshTokenExpiresAt` intact. The next `use` auto-
+snapshotted the outgoing account and copied that blanked file over a good profile. Both
+write paths tested only that the credentials file *existed*.
+
+That selective blanking is also what identified the cause: a byte copy cannot empty three
+fields and preserve four, so the source file already looked that way. The copy was faithful;
+the decision to copy was wrong.
+
+Fixed by `has_usable_token` / `Test-UsableToken`, applied at three points — `save` refuses
+to store a blanked token, `use` skips the outgoing snapshot instead of overwriting with one,
+and a profile whose stored token is already blank is refused as a switch target so selecting
+it cannot log you out. `list` and `current` surface the state in both human and `--json`
+output, and every credential overwrite now keeps one previous generation as
+`credentials.prev.json`. Nineteen assertions in the shared contract suite cover it, so both
+implementations answer for it.
 
 ## Out of scope
 
